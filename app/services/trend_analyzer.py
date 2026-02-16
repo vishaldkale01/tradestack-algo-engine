@@ -248,21 +248,23 @@ class TrendAnalyzer:
         is_uptrend = current_price > vwap and ema9 > ema21
         is_downtrend = current_price < vwap and ema9 < ema21
         
-        # Pattern Recognition
-        # We use a helper that looks at last few candles
-        patterns = identify_patterns(candles)
+        # Pattern Recognition with Location Sensitivity
+        # Identify key levels for current candle
+        levels = [vwap, ema9, ema21]
+        patterns = identify_patterns(candles, key_levels=levels)
         
         # Strategy 1: Trend Pullback w/ Pattern
         # Pre-req: ADX > 20 (Trend exists)
         if adx > 20: 
             if is_uptrend:
+                # Hammer or Bullish Engulfing
                 if patterns['is_bullish_engulfing'] or patterns['is_hammer']:
                     # Validation: Must be near EMA 9/21 (Value Area)
-                    dist_ema = abs(current_price - ema9)
-                    if dist_ema < (1.0 * atr): # Close to EMA (Relaxed to 1.0 ATR)
+                    # We give much higher score if Hammer is actually REJECTING the level
+                    if patterns.get('ham_at_level') or patterns['is_bullish_engulfing']:
                         signal = "BUY_CALL"
                         setup = "TREND_PULLBACK"
-                        score += 3
+                        score += 4 # increased from 3
                         
                         # TF5 Confirmation
                         if tf5_trend == "BULLISH": score += 2
@@ -270,11 +272,10 @@ class TrendAnalyzer:
 
             elif is_downtrend:
                 if patterns['is_bearish_engulfing'] or patterns['is_shooting_star']:
-                     dist_ema = abs(current_price - ema9)
-                     if dist_ema < (1.0 * atr):
+                     if patterns.get('ss_at_level') or patterns['is_bearish_engulfing']:
                         signal = "BUY_PUT"
                         setup = "TREND_PULLBACK"
-                        score += 3
+                        score += 4
                         
                         # TF5 Confirmation
                         if tf5_trend == "BEARISH": score += 2
@@ -319,6 +320,19 @@ class TrendAnalyzer:
         
         if rsi > 50 and signal == "BUY_CALL": score += 1
         if rsi < 50 and signal == "BUY_PUT": score += 1
+        
+        # New Filter: Volume Support
+        if patterns.get('has_volume_support'):
+            score += 1
+        else:
+            score -= 1 # Penalize if low volume
+            
+        # New Filter: RSI Extremes
+        if rsi > 70 and signal == "BUY_CALL":
+            score -= 3 # Don't buy in overbought territory unless massive momentum
+        if rsi < 30 and signal == "BUY_PUT":
+            score -= 3 # Don't sell in oversold territory
+            
         if is_strong_candle(last_candle): score += 1
         
         if score < Config.MIN_SCORE:

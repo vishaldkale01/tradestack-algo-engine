@@ -1,4 +1,5 @@
 import asyncio
+import pandas as pd
 from app.services.websocket_client import UpstoxWebSocket
 from app.services.trend_analyzer import TrendAnalyzer
 from app.services.market_data_service import MarketDataService
@@ -170,9 +171,19 @@ class UserTrader:
             symbol_index = "NSE_INDEX|Nifty Bank" # Default for now
             state = self.analyzer._get_state(symbol_index)
             
-            # Get last 20 candles for context
+            # Enrich context with PCR Trend and 5m Bias
+            pcr_trend = self.analyzer.analyze_oi_trends(state)
             recent = state.candles[-20:] if state else []
             
+            # Calculate 5m Bias (EMA21)
+            df_5m = self.analyzer.resample_to_5min(state.candles)
+            ema_bias_5m = "NEUTRAL"
+            if not df_5m.empty and len(df_5m) > 21:
+                df_5m['ema21'] = df_5m.ta.ema(length=21)
+                last_5m = df_5m.iloc[-1]
+                if pd.notna(last_5m['ema21']):
+                    ema_bias_5m = "BULLISH" if last_5m['close'] > last_5m['ema21'] else "BEARISH"
+
             ai_context = {
                 "instrument": "Bank Nifty",
                 "signal_data": signal,
@@ -181,6 +192,9 @@ class UserTrader:
                     for c in recent
                 ],
                 "adx": signal.get('adx'),
+                "pcr": state.pcr,
+                "pcr_trend": pcr_trend,
+                "ema_bias_5m": ema_bias_5m,
                 "pattern": signal.get('setup')
             }
             

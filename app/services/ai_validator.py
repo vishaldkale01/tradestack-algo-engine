@@ -25,25 +25,40 @@ class AIValidator:
         if not self.model:
             return True, "No API Key configured. Defaulting to GO."
 
-        # Prepare Prompt
+        # Prepare Prompt with Chain-of-Thought
         prompt = f"""
-        Act as a professional Bank Nifty scalper. Validate this signal:
-        Signal: {context.get('signal_data', {})}
-        Market Context: {context.get('market_context', {})}
-        Symbol: {context.get('instrument', 'BANKNIFTY')}
-        
-        Indicators:
-        - ADX: {context.get('adx', 'N/A')}
-        - Price Position: {context.get('price_pos', 'N/A')}
-        - Pattern: {context.get('pattern', 'N/A')}
-        
-        Recent Candles (1-min):
-        {context.get('recent_candles', [])}
+        Act as a professional high-frequency Bank Nifty scalper with 15 years of experience.
+        Your task is to provide a final 'Veto' or 'Approval' for an incoming trade signal.
 
-        Instructions:
-        1. Repy ONLY with valid JSON.
-        2. Format: {{"verdict": "GO" or "NO_GO", "reason": "concise explanation", "confidence": 1-10}}
-        3. Be conservative. If volatility is dry or patterns are messy, reject.
+        ### SIGNAL DATA:
+        {json.dumps(context.get('signal_data', {}), indent=2)}
+
+        ### MARKET CONTEXT (Index):
+        - Current Symbol: {context.get('instrument', 'BANKNIFTY')}
+        - ADX (14): {context.get('adx', 'N/A')} (Value > 25 suggests strong trend)
+        - PCR (Put-Call Ratio): {context.get('pcr', 'N/A')} (Rising PCR > 1.2 is Bullish, Falling PCR < 0.8 is Bearish)
+        - PCR 5-min Trend: {context.get('pcr_trend', 'N/A')}
+        - 5m EMA Bias: {context.get('ema_bias_5m', 'N/A')} (Price vs EMA21)
+
+        ### RECENT CANDLES (1-minute):
+        {json.dumps(context.get('recent_candles', []), indent=2)}
+
+        ### ANALYSIS GUIDELINES:
+        1. **Volatility Filter**: If ADX < 20, suggest NO_GO unless it's a clear range breakout.
+        2. **Counter-Trend Check**: If signal is BUY_CALL but PCR is falling sharply or below 0.7, be extremely cautious (NO_GO preferred).
+        3. **Pattern Integrity**: Analyze if the 'Pattern' reported matches the candle shapes in 'Recent Candles'.
+        4. **Multi-Timeframe**: Prioritize signals that align with 5m EMA Bias.
+
+        ### RESPONSE FORMAT:
+        Reply ONLY with valid JSON.
+        {{
+            "thought_process": "Brief step-by-step reasoning (Chain-of-Thought)",
+            "verdict": "GO" or "NO_GO",
+            "reason": "concise explanation for the trader logs",
+            "confidence": 1-10
+        }}
+
+        Be conservative. It is better to miss a good trade than to enter a bad one in a choppy market.
         """
 
         try:

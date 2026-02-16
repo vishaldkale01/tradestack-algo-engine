@@ -177,10 +177,10 @@ def check_volume_breakout(current: Dict[str, Any], recent_candles: List[Dict[str
     
     return curr_vol > multiplier * avg_vol
 
-def identify_patterns(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
+def identify_patterns(candles: List[Dict[str, Any]], key_levels: List[float] = None) -> Dict[str, Any]:
     """
     Main aggregator function to check for patterns on the latest candle.
-    Returns dictionary with detected pattern flags.
+    If key_levels provided, it checks if patterns occur AT those levels (Rejection).
     """
     if len(candles) < 2:
         return {}
@@ -188,17 +188,38 @@ def identify_patterns(candles: List[Dict[str, Any]]) -> Dict[str, Any]:
     current = candles[-1]
     previous = candles[-2]
     
-    # Recent history for averages (last 5 for range, last 20 for volume)
-    # Exclude current candle for average calculations
+    # Recent history for averages
     history_5 = candles[-6:-1] if len(candles) >= 6 else candles[:-1]
     history_20 = candles[-21:-1] if len(candles) >= 21 else candles[:-1]
 
+    # Pattern Basic Checks
+    is_ham = is_hammer(current)
+    is_ss = is_shooting_star(current)
+    is_bull_eng = is_bullish_engulfing(current, previous)
+    is_bear_eng = is_bearish_engulfing(current, previous)
+
+    # Location Validation (Optional)
+    # A Hammer is stronger if its Low tails a key level
+    # A Shooting Star is stronger if its High tails a key level
+    ham_rejected_level = False
+    ss_rejected_level = False
+    
+    if key_levels:
+        for lvl in key_levels:
+            # 10 point buffer for Bank Nifty
+            if is_ham and abs(current['low'] - lvl) < 15:
+                ham_rejected_level = True
+            if is_ss and abs(current['high'] - lvl) < 15:
+                ss_rejected_level = True
+
     result = {
         "strong_candle": is_strong_candle(current),
-        "is_hammer": is_hammer(current),
-        "is_shooting_star": is_shooting_star(current),
-        "is_bullish_engulfing": is_bullish_engulfing(current, previous),
-        "is_bearish_engulfing": is_bearish_engulfing(current, previous),
+        "is_hammer": is_ham,
+        "ham_at_level": ham_rejected_level,
+        "is_shooting_star": is_ss,
+        "ss_at_level": ss_rejected_level,
+        "is_bullish_engulfing": is_bull_eng,
+        "is_bearish_engulfing": is_bear_eng,
         "is_inside_bar": is_inside_bar(current, previous),
         "is_range_compression": is_range_compression(current, history_5),
         "has_volume_support": check_volume_breakout(current, history_20, multiplier=1.2)
