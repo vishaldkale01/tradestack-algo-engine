@@ -1,21 +1,90 @@
 import asyncio
 import json
+import ssl
+import threading
+import websocket
 import upstox_client
 from upstox_client.rest import ApiException
+
+# ----------------------------------------------------------------------
+# WebSocket V3 Session Patch: Fixes the 403 Forbidden Handshake
+# ----------------------------------------------------------------------
+class AuthorizedMarketDataFeederV3(upstox_client.feeder.market_data_feeder_v3.MarketDataFeederV3):
+    """
+    Overrides the SDK feeder to allow connecting to a dynamic authorized URI
+    instead of the hardcoded legacy v3 endpoint.
+    """
+    def __init__(self, api_client=None, instrumentKeys=[], mode="full", 
+                 on_open=None, on_message=None, on_error=None, on_close=None, 
+                 authorized_url=None):
+        super().__init__(api_client, instrumentKeys, mode, on_open, on_message, on_error, on_close)
+        self.authorized_url = authorized_url
+
+    def connect(self):
+        if self.ws and self.ws.sock:
+            return
+
+        sslopt = {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
+        
+        # USE THE DYNAMIC AUTHORIZED URL if provided
+        ws_url = self.authorized_url or "wss://api.upstox.com/v3/feed/market-data-feed"
+        
+        # If we have an authorized URL (V3), Upstox usually RJECTS the Authorization header
+        # because the 'code' in the URL already authorizes the session.
+        if self.authorized_url:
+            headers = {}
+            print(f"[DEBUG] V3 Authorized Flow: Skipping Authorization header.")
+        else:
+            headers = {'Authorization': self.api_client.configuration.auth_settings().get("OAUTH2")["value"]}
+        
+        print(f"[DEBUG] Connecting to authorized WebSocket: {ws_url[:80]}...")
+        
+        self.ws = websocket.WebSocketApp(ws_url,
+                                         header=headers,
+                                         on_open=self.on_open,
+                                         on_message=self.on_message,
+                                         on_error=self.on_error,
+                                         on_close=self.on_close)
+
+        threading.Thread(target=self.ws.run_forever,
+                         kwargs={"sslopt": sslopt}).start()
+
+class AuthorizedMarketDataStreamerV3(upstox_client.MarketDataStreamerV3):
+    """
+    Overrides the SDK streamer to inject our AuthorizedMarketDataFeederV3.
+    """
+    def __init__(self, api_client=None, instrumentKeys=[], mode="ltpc", authorized_url=None):
+        super().__init__(api_client, instrumentKeys, mode)
+        self.authorized_url = authorized_url
+
+    def connect(self):
+        # We override connect to use our CUSTOM feeder class
+        self.feeder = AuthorizedMarketDataFeederV3(
+            api_client=self.api_client, 
+            instrumentKeys=self.instrumentKeys, 
+            mode=self.mode, 
+            on_open=self.handle_open, 
+            on_message=self.handle_message, 
+            on_error=self.handle_error, 
+            on_close=self.handle_close,
+            authorized_url=self.authorized_url
+        )
+        self.feeder.connect()
 
 
 class UpstoxWebSocket:
     def __init__(self, access_token: str, user_id: str = None, config: dict = None, on_data_callback=None):
-        """
-        access_token: Upstox OAuth Access Token
-        user_id: Optional custom user id (for multi-user setups)
-        config: { symbols: ["NSE_INDEX|Nifty Bank", ...] }
-        on_data_callback: Async function to call when data arrives
-        """
-        self.access_token = access_token
+        self.access_token = access_token.strip() if access_token else ""
+        if self.access_token.startswith("Bearer "):
+            self.access_token = self.access_token.replace("Bearer ", "").strip()
         self.user_id = user_id
         self.config = config or {}
         self.on_data_callback = on_data_callback
+
+        if self.access_token:
+             print(f"[DEBUG] UpstoxWebSocket initialized for {user_id}. Token len={len(self.access_token)}")
+        else:
+             print(f"[ERROR] UpstoxWebSocket: Token for {user_id} is EMPTY!")
 
         self.symbols = self.config.get("symbols", [
             "NSE_INDEX|Nifty Bank",
@@ -66,30 +135,45 @@ class UpstoxWebSocket:
     def on_error(self, error):
         """Called when an error occurs"""
         print(f"❌ WebSocket error: {error}")
+        if "403" in str(error):
+            print("[HINT] 403 Forbidden often happens after hours or with invalid subscription permissions." , error)
 
-    def on_close(self):
+    def on_close(self, close_code, reason):
         """Called when WebSocket connection closes"""
-        print("🔌 WebSocket closed")
+        print(f"🔌 WebSocket closed (Code: {close_code}, Reason: {reason})")
 
     # ----------------------------------------------------------------------
     # Initialize streamer (replaces load_proto + get_market_feed_url)
     # ----------------------------------------------------------------------
     def _initialize_streamer(self):
-        """Initialize the market data streamer"""
+        """Initialize the market data streamer with a manual Handshake Authorization"""
         if not self._initialized:
-            print("🔌 Initializing Upstox WebSocket…")
+            print("🔌 Initializing Upstox Authorized V3 WebSocket…")
             
-            # Create configuration and set access token
+            # Create configuration
             configuration = upstox_client.Configuration()
             configuration.access_token = self.access_token
-            
-            # Create API client
             api_client = upstox_client.ApiClient(configuration)
             
-            # Initialize streamer with API client
-            self.streamer = upstox_client.MarketDataStreamerV3(api_client)
+            # 1. FETCH AUTHORIZED REDIRECT URI (fixes 403 Forbidden)
+            authorized_url = None
+            try:
+                print("[DEBUG] Requesting authorized WebSocket endpoint...")
+                api_instance = upstox_client.WebsocketApi(api_client)
+                auth_response = api_instance.get_market_data_feed_authorize_v3()
+                
+                if hasattr(auth_response, 'data') and hasattr(auth_response.data, 'authorized_redirect_uri'):
+                    authorized_url = auth_response.data.authorized_redirect_uri
+                    print(f"[OK] Authorized URI obtained: {authorized_url[:60]}...")
+                else:
+                    print(f"[WARN] Authorization response did not contain link. Falling back to SDK default.")
+            except Exception as e:
+                print(f"[ERROR] Failed to fetch WebSocket authorization: {e}. Handshake might fail with 403.")
+
+            # 2. INITIALIZE CUSTOM STREAMER
+            self.streamer = AuthorizedMarketDataStreamerV3(api_client, authorized_url=authorized_url)
             
-            # Register event handlers using .on() method
+            # Register event handlers
             self.streamer.on("open", self.on_open)
             self.streamer.on("message", self.on_message)
             self.streamer.on("error", self.on_error)

@@ -39,6 +39,7 @@ class UserTrader:
         self.analyzer = TrendAnalyzer(user_id)
         self.ai_validator = AIValidator()
         self.active_trade: Optional[ActiveTradeContext] = None
+        self.strike_map: Dict[str, str] = {} # "45000_CE" -> "NSE_FO|BANKNIFTY..."
 
     async def on_market_data(self, message):
         """Callback from WebSocket"""
@@ -210,25 +211,17 @@ class UserTrader:
                 print(f"[AI_PASS] AI Approved signal: {ai_reason}")
         
         # 1. Identify Option Strike (ATM)
-        # We need to pick the right option based on 'signal' (BUY_CALL / BUY_PUT)
-        # signal['entry_price'] is Index Spot Price.
-        # We need to look up the Option Instrument Key we are subscribed to
-        
-        # Simplify: Use the 'opt_instrument_key' if we tracked it, or calculate ATM again.
-        # For MVP: Let's assume we find the ATM strike from our MarketDataService or Analyzer Context
-        # Analyzer now tracks 'context'. 
-        
-        # Quick Hack: Calculate ATM from Spot Entry
         target_strike = round(signal['entry_price'] / 100) * 100
         option_type = "CE" if "CALL" in signal['signal'] else "PE"
-        # We need the Instrument Key for this Strike + Type
-        # Ideally, Analyzer should return the Instrument Key to trade.
-        # Since it doesn't yet, we'll try to reconstruct or pick from subscription.
-        # This is a gap. I will assume we have a helper or just print mapping for now.
-        # REALITY: We need to map Strike -> Instrument Key. 
-        # For now, I will use a placeholder function or look at self.analyzer.state keys
         
-        instrument_key_to_trade = f"NSE_FO|BANKNIFTY...{target_strike}{option_type}" # Pseudo
+        strike_key = f"{target_strike}_{option_type}"
+        instrument_key_to_trade = self.strike_map.get(strike_key)
+        
+        if not instrument_key_to_trade:
+             # Fallback: Construct it if map is empty (though loop should populate it)
+             # This is a bit risky but better than failing if loop just started
+             print(f"[WARN] Strike {strike_key} not in map, constructing pseudo key")
+             instrument_key_to_trade = f"NSE_FO|BANKNIFTY_{target_strike}_{option_type}"
         
         # 2. Place Broker Order
         qty = 15 # Freeze qty
@@ -284,25 +277,39 @@ class UserTrader:
         
         while self.is_active:
             try:
+                # 0. Asset-Specific Setup
+                # Determine Step: Bank Nifty = 100, Nifty 50 = 50
+                step = 100 if "Bank" in symbol_index else 50
+                
+                # Normalize key to be safe
+                symbol_index_norm = self.market_data_service.normalize_instrument_key(symbol_index)
+                
                 # 1. Get Spot Price to identify ATM
-                market_status = await self.market_data_service.get_market_status(symbol_index)
-                if not market_status:
-                    print("[WARN] Could not fetch market status, retrying in 1 min..." , market_status)
-                    await asyncio.sleep(60)
+                market_status = await self.market_data_service.get_market_status(symbol_index_norm)
+                if not market_status or market_status == 0:
+                    print(f"[WARN] Market Status for {symbol_index_norm} is 0. Retrying in 30s...")
+                    await asyncio.sleep(30)
                     continue
                 
                 # 2. Fetch Option Chain (Current Expiry)
-                # For demo, hardcoding generic expiry logic or need a function to get next expiry
-                # This needs to be dynamic. 
-                expiry = "2025-01-01" # Placeholder - In real app, calculate next Thursday
+                expiry = await self.market_data_service.get_next_expiry(symbol_index_norm)
                 
                 # Fetch chain
-                chain_data = await self.market_data_service.fetch_option_chain(symbol_index, expiry)
+                chain_data = await self.market_data_service.fetch_option_chain(symbol_index_norm, expiry)
                 
                 # 3. Extract Strikes & PCR
                 sub_keys, metadata = self.market_data_service.extract_target_strikes(
-                    chain_data, market_status, step=100
+                    chain_data, market_status, step=step
                 )
+                
+                # Debug: If chain has data but we subscribed to 0, show what's available
+                if not sub_keys and chain_data.get('data'):
+                    avail = [str(x['strike_price']) for x in chain_data['data'][:5]]
+                    print(f"[DEBUG] Chain found but no strikes near {market_status}. Available: {', '.join(avail)}...")
+                
+                # Update local strike map
+                for skey, sval in metadata.get('strikes', {}).items():
+                    self.strike_map[skey] = sval['instrument_key']
                 
                 pcr = metadata.get('pcr', 0)
                 total_call_oi = metadata.get('total_call_oi', 0)
@@ -339,7 +346,7 @@ class UserTrader:
                         "pcr": pcr,
                         "spot_price": market_status,
                         "indicators": {
-                            "vwap": state.vwap_cum_vol_price / state.vwap_cum_vol if state.vwap_cum_vol > 0 else 0,
+                            "vwap": state.vwap['cum_pv'] / state.vwap['cum_vol'] if state.vwap['cum_vol'] > 0 else 0,
                             # EMA/Supertrend are calculated on the fly in Analyzer, 
                             # we could store the last calculated values if we cached them.
                         }
@@ -360,6 +367,9 @@ class UserTrader:
         print(f"[START] Starting trading for user {self.user_id}")
         self.is_active = True
         await self.audit_log.log("TRADING_SESSION_START", details=self.config)
+        
+        # 0. Canonical Key Discovery (Auth Source)
+        await self.market_data_service.discover_canonical_keys(["Nifty Bank", "Nifty 50"])
         
         # Initialize WebSocket for this user
         # Pass callback
