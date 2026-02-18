@@ -70,25 +70,21 @@ class ActiveTradeContext:
         if self.trailing_active:
             new_sl = self.current_sl
             
+            # Vol-Trail (ATR Based) - More robust than just Candle H/L
+            atr_buffer = 1.5 * self.atr
+            
             if self.trade.tradeType == TradeType.CALL:
-                # Trail using Previous Candle Low (passed as 'low' here usually representing last completed candle low)
-                # But for safety, we allow standard ATR trailing or structured trailing.
-                # User asked: "Trail using Previous candle low (CALL)"
-                # If we are in the middle of a candle, we might not have 'prev candle low' easily unless passed context.
-                # Assuming 'low' arg is the relevant anchor.
-                
-                # Logic: Never move SL down
-                if low > self.current_sl:
-                    new_sl = low
-                    
+                # Trail using price minus ATR buffer
+                vol_trail_sl = current_price - atr_buffer
+                # Also consider candle low for aggressive trail
+                new_sl = max(self.current_sl, vol_trail_sl, low)
             else: # PUT
-                # Trail using Candle High
-                if high < self.current_sl:
-                    new_sl = high
+                vol_trail_sl = current_price + atr_buffer
+                new_sl = min(self.current_sl, vol_trail_sl, high)
             
             if new_sl != self.current_sl:
                 self.current_sl = new_sl
                 actions["update_sl"] = self.current_sl
-                actions["log"] = f"Trailing SL Updated to {new_sl}"
+                actions["log"] = f"Trailing SL Updated to {new_sl} (Vol-Trail)"
 
         return actions

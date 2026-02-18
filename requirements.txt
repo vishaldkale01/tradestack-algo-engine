@@ -6,7 +6,9 @@ protobuf
 websockets
 upstox-python-sdk
 redis
+numpy
 pandas
 pandas_ta
 fastapi
 uvicorn
+scipy

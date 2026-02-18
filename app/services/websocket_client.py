@@ -29,13 +29,9 @@ class AuthorizedMarketDataFeederV3(upstox_client.feeder.market_data_feeder_v3.Ma
         # USE THE DYNAMIC AUTHORIZED URL if provided
         ws_url = self.authorized_url or "wss://api.upstox.com/v3/feed/market-data-feed"
         
-        # If we have an authorized URL (V3), Upstox usually RJECTS the Authorization header
-        # because the 'code' in the URL already authorizes the session.
-        if self.authorized_url:
-            headers = {}
-            print(f"[DEBUG] V3 Authorized Flow: Skipping Authorization header.")
-        else:
-            headers = {'Authorization': self.api_client.configuration.auth_settings().get("OAUTH2")["value"]}
+        # Upstox V3 Market Data Feeder often requires BOTH the authorized 'code' in the URL 
+        # AND the Authorization header for the handshake to succeed (avoids 401).
+        headers = {'Authorization': self.api_client.configuration.auth_settings().get("OAUTH2")["value"]}
         
         print(f"[DEBUG] Connecting to authorized WebSocket: {ws_url[:80]}...")
         
@@ -93,6 +89,8 @@ class UpstoxWebSocket:
 
         self.streamer = None
         self._initialized = False
+        self.loop = None
+        self.is_connected = False
 
     # ----------------------------------------------------------------------
     # Callback: Handle incoming market data
@@ -107,26 +105,27 @@ class UpstoxWebSocket:
             if not feeds:
                 return
 
+            # Default logging for pulse check
+            if feeds:
+                 first_key = list(feeds.keys())[0] if feeds else "N/A"
+                 print(f"[WS] Tick Received: {len(feeds)} instruments (e.g. {first_key}) ={}")
+
             # If a callback is registered, pass the data asynchronously
-            if self.on_data_callback:
-                # We need to ensure this is run in the event loop
-                try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        loop.create_task(self.on_data_callback(message))
-                except RuntimeError:
-                    # Fallback if no loop (should not happen in async app)
-                    pass
-            else:
-                # Default logging if no callback
-                print(f"📈 Tick Data: {len(feeds)} instruments updated")
+            if self.on_data_callback and self.loop:
+                # Thread-safe dispatch to the main event loop
+                self.loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(self.on_data_callback(message))
+                )
+            elif not self.loop:
+                print(f"[WARN] WebSocket received data but event loop is not captured!")
                 
         except Exception as e:
-            print(f"❌ Error processing message: {e}")
+            print(f"[ERROR] Error processing message: {e}")
 
     def on_open(self):
         """Called when WebSocket connection opens"""
-        print(f"✅ WebSocket Connected for {self.user_id}")
+        print(f"[OK] WebSocket Connected for {self.user_id}")
+        self.is_connected = True
         
         # Subscribe to initial instruments
         if self.symbols:
@@ -134,13 +133,13 @@ class UpstoxWebSocket:
 
     def on_error(self, error):
         """Called when an error occurs"""
-        print(f"❌ WebSocket error: {error}")
+        print(f"[ERROR] WebSocket error: {error}")
         if "403" in str(error):
             print("[HINT] 403 Forbidden often happens after hours or with invalid subscription permissions." , error)
 
     def on_close(self, close_code, reason):
         """Called when WebSocket connection closes"""
-        print(f"🔌 WebSocket closed (Code: {close_code}, Reason: {reason})")
+        print(f"[WS] WebSocket closed (Code: {close_code}, Reason: {reason})")
 
     # ----------------------------------------------------------------------
     # Initialize streamer (replaces load_proto + get_market_feed_url)
@@ -187,6 +186,9 @@ class UpstoxWebSocket:
     async def start(self):
         """Initialize and start the market data streamer"""
         try:
+            # Capture the current event loop for thread-safe callbacks later
+            self.loop = asyncio.get_running_loop()
+            
             # Initialize streamer
             self._initialize_streamer()
             
@@ -201,9 +203,9 @@ class UpstoxWebSocket:
                 await asyncio.sleep(1)
                 
         except ApiException as e:
-            print(f"❌ API Exception: {e}")
+            print(f"[ERROR] API Exception: {e}")
         except Exception as e:
-            print(f"❌ Connection error: {e}")
+            print(f"[ERROR] Connection error: {e}")
 
     # ----------------------------------------------------------------------
     # Stop WebSocket Connection
@@ -212,7 +214,7 @@ class UpstoxWebSocket:
         """Gracefully close the WebSocket connection"""
         if self.streamer:
             self.streamer.disconnect()
-            print("🔌 WebSocket disconnected")
+            print(f"[WS] WebSocket disconnected")
 
     # ----------------------------------------------------------------------
     # Change subscription (add/remove instruments)
@@ -225,18 +227,18 @@ class UpstoxWebSocket:
         if self.streamer and instruments:
             try:
                 self.streamer.subscribe(instruments, mode)
-                print(f"📨 Subscribed to {len(instruments)} instruments")
+                print(f"[WS] Subscribed to {len(instruments)} instruments")
             except Exception as e:
-                print(f"❌ Subscribe Error: {e}")
+                print(f"[ERROR] Subscribe Error: {e}")
 
     def unsubscribe(self, instruments: list):
         """Unsubscribe from instruments"""
         if self.streamer and instruments:
             try:
                 self.streamer.unsubscribe(instruments)
-                print(f"📭 Unsubscribed from {len(instruments)} instruments")
+                print(f"[WS] Unsubscribed from {len(instruments)} instruments")
             except Exception as e:
-                print(f"❌ Unsubscribe Error: {e}")
+                print(f"[ERROR] Unsubscribe Error: {e}")
 
 
 # ----------------------------------------------------------------------

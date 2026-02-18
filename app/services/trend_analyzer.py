@@ -5,6 +5,7 @@ import pandas_ta as ta
 from dataclasses import dataclass, field
 from app.models.trade import TradeType
 from app.utils.patterns import identify_patterns, is_strong_candle
+from app.utils.math_utils import calculate_alma, calculate_zscore
 
 # -----------------------------------------------------------------------------
 # CONSTANTS & CONFIGURATION
@@ -112,30 +113,42 @@ class TrendAnalyzer:
 
     def analyze_oi_trends(self, state: MarketState) -> str:
         """
-        Analyze OI History for sentiment.
+        Analyze OI History for sentiment and surges.
         Returns: BULLISH, BEARISH, NEUTRAL
         """
         if len(state.oi_history) < 2:
             return "NEUTRAL"
             
-        avg_pcr = sum(x['pcr'] for x in state.oi_history[-3:]) / min(len(state.oi_history), 3)
-        
-        # Trend of PCR
+        # 1. PCR Trend
         curr_pcr = state.oi_history[-1]['pcr']
         prev_pcr = state.oi_history[0]['pcr'] # From start of window
         
+        sentiment = "NEUTRAL"
         if curr_pcr > 1.2 and curr_pcr > prev_pcr:
-            return "BULLISH" # High PCR and Rising
+            sentiment = "BULLISH" # High PCR and Rising
         elif curr_pcr < 0.8 and curr_pcr < prev_pcr:
-            return "BEARISH" # Low PCR and Falling
+            sentiment = "BEARISH" # Low PCR and Falling
             
-        return "NEUTRAL"
+        # 2. OI Surge Detection (Institutional Move)
+        # Calculate % Change in total OI over last 5 mins (or history)
+        curr_total_oi = state.oi_history[-1]['call_oi'] + state.oi_history[-1]['put_oi']
+        prev_total_oi = state.oi_history[-2]['call_oi'] + state.oi_history[-2]['put_oi']
+        
+        if prev_total_oi > 0:
+            pct_change = (curr_total_oi - prev_total_oi) / prev_total_oi
+            if pct_change >= 0.05: # >= 5% surge in last snapshot
+                state.last_oi_surge = {"pct": pct_change, "time": state.oi_history[-1]['timestamp']}
+                
+        return sentiment
 
     def process_tick(self, instrument_key: str, candle: Dict, is_index: bool = False) -> Dict:
         """
         Main entry point for processing a new 1-min candle.
         Returns a Signal Dict if opportunity found, else empty.
         """
+        if is_index:
+            print(f"[TrendAnalyzer] Processing 1-min candle for {instrument_key}")
+        
         s = self._get_state(instrument_key)
         
         # 1. Update Candle Store
@@ -201,6 +214,11 @@ class TrendAnalyzer:
         df['rsi'] = df.ta.rsi(length=14)
         df['atr'] = df.ta.atr(length=Config.ATR_PERIOD)
         
+        # --- SciPy/NumPy Advanced Indicators ---
+        prices = df['close'].values
+        df['alma9'] = calculate_alma(prices, window=9, offset=0.85, sigma=6)
+        df['zscore20'] = calculate_zscore(prices, window=20)
+        
         # ADX
         adx_df = df.ta.adx(length=14)
         if adx_df is not None and not adx_df.empty:
@@ -237,6 +255,8 @@ class TrendAnalyzer:
         ema9, ema21 = c['ema9'], c['ema21']
         rsi, adx, atr = c['rsi'], c['adx'], c['atr']
         st_dir = c['st_dir']
+        alma9 = c['alma9']
+        zscore = c['zscore20']
         
         # --- Logic ---
         
@@ -245,8 +265,9 @@ class TrendAnalyzer:
         score = 0
         
         # Bias Detection
-        is_uptrend = current_price > vwap and ema9 > ema21
-        is_downtrend = current_price < vwap and ema9 < ema21
+        # Use ALMA for more stable bias (less lag than EMA, more smooth than Price)
+        is_uptrend = current_price > vwap and alma9 > ema21
+        is_downtrend = current_price < vwap and alma9 < ema21
         
         # Pattern Recognition with Location Sensitivity
         # Identify key levels for current candle
@@ -281,12 +302,22 @@ class TrendAnalyzer:
                         if tf5_trend == "BEARISH": score += 2
                         elif tf5_trend == "BULLISH": score -= 2
         
-        # Strategy 2: CPR Rejection / Bounce (New)
+        # Strategy 2: CPR Rejection / Bounce
         # If price touches CPR Top/Bottom and reverses
-        # Requires CPR to be set
         if state.cpr['pivot'] > 0:
-             # Logic placeholder for CPR bounce
-             pass
+             tc, bc = state.cpr['tc'], state.cpr['bc']
+             # Rejection from Top Central (TC) in Uptrend
+             if is_uptrend and abs(last_candle['low'] - tc) < 15:
+                  if patterns['is_hammer'] or patterns['is_bullish_engulfing']:
+                       signal = "BUY_CALL"
+                       setup = "CPR_BOUNCE"
+                       score += 5 
+             # Rejection from Bottom Central (BC) in Downtrend
+             elif is_downtrend and abs(last_candle['high'] - bc) < 15:
+                  if patterns['is_shooting_star'] or patterns['is_bearish_engulfing']:
+                       signal = "BUY_PUT"
+                       setup = "CPR_BOUNCE"
+                       score += 5
 
         # Strategy 3: Supertrend Reversal
         # Aggressive entry on ST flip
@@ -327,11 +358,27 @@ class TrendAnalyzer:
         else:
             score -= 1 # Penalize if low volume
             
+        # New Filter: OI Surge Support
+        if hasattr(state, 'last_oi_surge'):
+             time_since_surge = (timestamp - state.last_oi_surge['time']).total_seconds()
+             if time_since_surge < 600: # Surge in last 10 mins
+                  score += 2
+                  print(f"[BONUS] OI Surge detected ({state.last_oi_surge['pct']:.1%}) - boosting confidence")
+            
         # New Filter: RSI Extremes
         if rsi > 70 and signal == "BUY_CALL":
             score -= 3 # Don't buy in overbought territory unless massive momentum
         if rsi < 30 and signal == "BUY_PUT":
             score -= 3 # Don't sell in oversold territory
+            
+        # --- SciPy Z-Score Filter (Extreme Move Check) ---
+        if zscore > 2.0 and signal == "BUY_CALL":
+            score -= 5 # Massive over-extension, high risk of reversal
+            print(f"[FILTER] Z-Score {zscore:.2f} too high for BUY_CALL. Capping risk.")
+        
+        if zscore < -2.0 and signal == "BUY_PUT":
+            score -= 5
+            print(f"[FILTER] Z-Score {zscore:.2f} too low for BUY_PUT. Capping risk.")
             
         if is_strong_candle(last_candle): score += 1
         

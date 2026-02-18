@@ -79,13 +79,16 @@ class MarketDataService:
         for entry in data:
             if entry.get('segment') == 'NSE_INDEX':
                 name = entry.get('name', '')
+                trading_symbol = entry.get('trading_symbol', '')
                 instr_key = entry.get('instrument_key', '')
                 
                 for s in symbols:
-                    if s.lower() == name.lower() or s.lower() in name.lower():
+                    # Match name OR trading_symbol
+                    if s.lower() == name.lower() or s.lower() in name.lower() or s.lower() == trading_symbol.lower():
                         found_keys[s] = instr_key
                         self.discovered_keys[f"NSE_INDEX|{s}"] = instr_key
                         self.discovered_keys[instr_key] = instr_key
+                        print(f"[DEBUG] Canonical mapping: {s} -> {instr_key} (Name: {name}, Symbol: {trading_symbol})")
         
         if found_keys:
             print(f"[OK] Canonical discovery complete: {found_keys}")
@@ -98,65 +101,56 @@ class MarketDataService:
         if not key: return ""
         return key.replace(':', '|') 
 
-    async def _search_valid_key_and_expiry(self, requested_key: str) -> Tuple[Optional[str], Optional[str]]:
+    async def fetch_expiry_dates(self, instrument_key: str) -> List[str]:
         """
-        Deep search for a valid instrument key and current expiry.
-        Ensures the discovered key uses the pipe '|' separator preferred by v2 APIs.
+        Fetch available expiry dates for an instrument using the /v2/option/contract API.
         """
-        # Formats to try (always force Pipe here as it's for Option Chain)
-        base_clean = requested_key.replace(':', '|')
-        candidates = [base_clean]
-        
-        core_name = base_clean.split('|')[-1]
-        candidates.extend([
-            f"NSE_INDEX|{core_name.upper()}",
-            f"NSE_INDEX|{core_name.replace(' ', '_')}",
-            f"NSE_INDEX|{core_name.replace('_', ' ')}"
-        ])
-        
-        # De-duplicate
-        candidates = list(dict.fromkeys(candidates))
-        
-        async with httpx.AsyncClient() as client:
-            for fmt in candidates:
-                url = f"{self.base_url}/option/chain"
-                
-                # Try common expiry dates
-                today = datetime.now()
-                potential_dates = []
-                for days in range(14): 
-                    target = today + timedelta(days=days)
-                    if target.weekday() in [2, 3]: # Wed or Thu
-                        potential_dates.append(target.strftime("%Y-%m-%d"))
+        # Ensure pipe for V2 API
+        actual_key = self.normalize_instrument_key(self.discovered_keys.get(instrument_key, instrument_key))
+        url = f"{self.base_url}/option/contract"
+        params = {"instrument_key": actual_key}
 
-                for exp in potential_dates:
-                    params = {"instrument_key": fmt, "expiry_date": exp}
-                    try:
-                        response = await client.get(url, params=params, headers=self.headers)
-                        if response.status_code == 200:
-                            data = response.json()
-                            if data.get('data'):
-                                print(f"[INFO] Validated working key for Option Chain: {fmt} @ {exp}")
-                                self.discovered_keys[requested_key] = fmt
-                                return fmt, exp
-                        elif response.status_code == 403:
-                            print(f"[DEBUG] Search loop hit 403 Forbidden for {fmt} @ {exp}. Handshake/Auth rejected.")
-                    except Exception as e:
-                        continue
-        return None, None
+        async with httpx.AsyncClient() as client:
+            try:
+                response = await client.get(url, params=params, headers=self.headers)
+                if response.status_code == 200:
+                    data = response.json()
+                    if data.get('status') == 'success' and 'data' in data:
+                        raw_data = data['data']
+                        
+                        # Handle both List[str] and List[Dict] (based on ref/option_contract.json)
+                        if raw_data and isinstance(raw_data[0], dict):
+                            # Extract unique expiries from contract objects
+                            expiries = sorted(list(set(item['expiry'] for item in raw_data if 'expiry' in item)))
+                        else:
+                            expiries = raw_data
+                            
+                        print(f"[OK] Fetched {len(expiries)} expiry dates for {actual_key}")
+                        return expiries
+                print(f"[ERROR] Failed to fetch contracts for {actual_key}: {response.text}")
+            except Exception as e:
+                print(f"[ERROR] Exception fetching option contracts: {e}")
+        return []
 
     async def get_next_expiry(self, instrument_key: str) -> str:
-        """Find the nearest expiry date."""
-        fmt, exp = await self._search_valid_key_and_expiry(instrument_key)
-        if exp: return exp
+        """Find the nearest expiry date using the official contracts API."""
+        expiries = await self.fetch_expiry_dates(instrument_key)
+        if expiries:
+            # Assume they are sorted or find the closest to today
+            today = datetime.now().strftime("%Y-%m-%d")
+            valid_expiries = sorted([e for e in expiries if e >= today])
+            if valid_expiries:
+                print(f"[INFO] Next expiry for {instrument_key}: {valid_expiries[0]}")
+                return valid_expiries[0]
         
+        # Fallback to rule-based if API fails
         today = datetime.now()
         target_day = 2 if "Bank" in instrument_key else 3
         days_ahead = target_day - today.weekday()
         if days_ahead < 0: days_ahead += 7
         
         fallback = (today + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
-        print(f"[WARN] Key validation failed for {instrument_key}. Falling back to rule: {fallback}")
+        print(f"[WARN] Contract discovery failed for {instrument_key}. Falling back to rule: {fallback}")
         return fallback
 
     async def fetch_option_chain(self, instrument_key: str, expiry_date: str) -> Dict:
@@ -166,6 +160,7 @@ class MarketDataService:
         actual_key = actual_key.replace(':', '|')
         
         url = f"{self.base_url}/option/chain"
+        print(f"[DEBUG] Option Chain URL: {url} , {actual_key} , {expiry_date} , {instrument_key}" )
         params = {"instrument_key": actual_key, "expiry_date": expiry_date}
         
         async with httpx.AsyncClient() as client:
@@ -175,7 +170,9 @@ class MarketDataService:
                     data = response.json()
                     if data.get('data'): 
                         print(f"[OK] Option Chain fetched for {actual_key} @ {expiry_date}: {len(data['data'])} strikes found.")
-                        print(f"[DEBUG] Option Chain Data: {data['data'][:2]}... (showing first 2 entries)")
+                        # Safeguard: showing first 2 entries only if they exist
+                        preview = data['data'][:2]
+                        print(f"[DEBUG] Option Chain Data Preview: {preview}")
                         return data
                     print(f"[DEBUG] Option Chain empty for {actual_key} @ {expiry_date}. Full Response: {data}")
                 else:
@@ -186,8 +183,11 @@ class MarketDataService:
         
         return {}
 
-    def extract_target_strikes(self, option_chain: Dict, spot_price: float, step: int = 100) -> Tuple[List[str], Dict]:
-        """Identify ATM, +1/-1 ITM/OTM strikes and return instrument_keys and metadata."""
+    def extract_target_strikes(self, option_chain: Dict, spot_price: float, step: int = 100, smart_selection: bool = True) -> Tuple[List[str], Dict]:
+        """
+        Identify target strikes and return instrument_keys and metadata.
+        Enhanced with Smart Selection (Delta, POP, Spread).
+        """
         if not option_chain or 'data' not in option_chain or not option_chain['data']:
             return [], {}
 
@@ -195,6 +195,24 @@ class MarketDataService:
         calls = {}
         puts = {}
         
+        # Internal helper for quality filtering
+        def is_quality_strike(opt):
+            if not opt or 'market_data' not in opt or 'option_greeks' not in opt:
+                return False
+            
+            # 1. Bid-Ask Spread Filter (< 1.5%)
+            md = opt['market_data']
+            ltp = md.get('ltp', 0)
+            if ltp > 0:
+                spread = (md.get('ask_price', 0) - md.get('bid_price', 0)) / ltp
+                if spread > 0.015: return False
+                
+            # 2. POP Filter (> 40%)
+            if opt['option_greeks'].get('pop', 0) < 40:
+                return False
+                
+            return True
+
         for entry in chain_data:
             strike_price = entry['strike_price']
             if entry['call_options']:
@@ -202,8 +220,39 @@ class MarketDataService:
             if entry['put_options']:
                 puts[strike_price] = entry['put_options']
 
-        atm_strike = round(spot_price / step) * step
-        target_strikes = [atm_strike - step, atm_strike, atm_strike + step]
+        # Determine Target Strikes
+        if smart_selection:
+            # Find strikes closest to Delta 0.5 for CE and -0.5 for PE
+            target_ce_strike = None
+            min_ce_delta_diff = 1.0
+            target_pe_strike = None
+            min_pe_delta_diff = 1.0
+            
+            for strike, opt in calls.items():
+                if is_quality_strike(opt):
+                    delta = opt['option_greeks'].get('delta', 0)
+                    if abs(delta - 0.5) < min_ce_delta_diff:
+                        min_ce_delta_diff = abs(delta - 0.5)
+                        target_ce_strike = strike
+            
+            for strike, opt in puts.items():
+                if is_quality_strike(opt):
+                    delta = opt['option_greeks'].get('delta', 0)
+                    if abs(abs(delta) - 0.5) < min_pe_delta_diff:
+                        min_pe_delta_diff = abs(abs(delta) - 0.5)
+                        target_pe_strike = strike
+            
+            # If smart selection fails to find quality strikes, fallback to distance-based
+            target_strikes = []
+            if target_ce_strike: target_strikes.append(target_ce_strike)
+            if target_pe_strike: target_strikes.append(target_pe_strike)
+            
+            if not target_strikes:
+                atm_strike = round(spot_price / step) * step
+                target_strikes = [atm_strike]
+        else:
+            atm_strike = round(spot_price / step) * step
+            target_strikes = [atm_strike - step, atm_strike, atm_strike + step]
         
         subscription_keys = []
         strike_metadata = {"pcr": 0.0, "strikes": {}}
@@ -219,30 +268,34 @@ class MarketDataService:
         strike_metadata['total_call_oi'] = total_call_oi
         strike_metadata['total_put_oi'] = total_put_oi
 
-        for strike in target_strikes:
-            if strike in calls:
-                ce_data = calls[strike]
-                subscription_keys.append(ce_data['instrument_key'])
-                strike_metadata['strikes'][f"{strike}_CE"] = {
-                    "instrument_key": ce_data['instrument_key'],
-                    "ltp": ce_data['market_data']['ltp'],
-                    "oi": ce_data['market_data']['oi'],
-                    "type": "CE", "strike": strike
+        # Helper to add strike to result
+        def add_opt(strike, opt_type):
+            data_map = calls if opt_type == "CE" else puts
+            if strike in data_map:
+                opt = data_map[strike]
+                subscription_keys.append(opt['instrument_key'])
+                strike_metadata['strikes'][f"{strike}_{opt_type}"] = {
+                    "instrument_key": opt['instrument_key'],
+                    "ltp": opt['market_data']['ltp'],
+                    "oi": opt['market_data']['oi'],
+                    "type": opt_type, "strike": strike,
+                    "delta": opt['option_greeks'].get('delta')
                 }
-            if strike in puts:
-                pe_data = puts[strike]
-                subscription_keys.append(pe_data['instrument_key'])
-                strike_metadata['strikes'][f"{strike}_PE"] = {
-                    "instrument_key": pe_data['instrument_key'],
-                    "ltp": pe_data['market_data']['ltp'],
-                    "oi": pe_data['market_data']['oi'],
-                    "type": "PE", "strike": strike
-                }
+
+        if smart_selection:
+            if target_ce_strike: add_opt(target_ce_strike, "CE")
+            if target_pe_strike: add_opt(target_pe_strike, "PE")
+        else:
+            for strike in target_strikes:
+                add_opt(strike, "CE")
+                add_opt(strike, "PE")
+                
         return subscription_keys, strike_metadata
 
     async def get_market_status(self, instrument_key: str = "NSE_INDEX|Nifty Bank") -> float:
         """Helper to get current index spot price and discover ACTUAL instrument keys."""
-        actual_key = self.discovered_keys.get(instrument_key, instrument_key)
+        # ENSURE PIPE for V2 LTP API
+        actual_key = self.normalize_instrument_key(self.discovered_keys.get(instrument_key, instrument_key))
         
         url = f"{self.base_url}/market-quote/ltp"
         params = {"instrument_key": actual_key}

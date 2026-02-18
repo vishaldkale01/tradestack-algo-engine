@@ -71,6 +71,7 @@ async def run_replay():
             self.risk_engine = risk_engine
             self.analyzer = analyzer
             self.active_trade = None
+            self.strike_map = {}
             self.is_active = True
             
         async def start(self):

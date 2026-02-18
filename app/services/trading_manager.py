@@ -48,11 +48,23 @@ class UserTrader:
             for instrument_key, feed in feeds.items():
                 
                 # Check if it's an Index or Option
+                # Normalize key to PIPE format for consistency with Analyzer/Warmup
+                instrument_key = instrument_key.replace(':', '|')
                 is_index = "INDEX" in instrument_key
                 
+                # V3 SDK Nesting: ff might contain 'indexFF' or 'marketFF'
                 ff = feed.get('ff', {})
+                if 'indexFF' in ff:
+                    ff = ff['indexFF']
+                elif 'marketFF' in ff:
+                    ff = ff['marketFF']
+                
                 ltpc = ff.get('ltpc', {})
                 ltp = ltpc.get('ltp', ltpc.get('cp', 0))
+                
+                if is_index:
+                    print(f"[DATA] Index Tick: {instrument_key} @ {ltp}")
+                
                 if not ltp: continue
                 
                 # Extract Candle Data for Analyzer
@@ -61,7 +73,9 @@ class UserTrader:
                     ohlc_data = ff['marketOHLC'].get('ohlc', [])
                     if ohlc_data:
                         for c in ohlc_data:
-                             if c.get('interval') == 'I1':
+                             # interval 'I1' for 1min, '1d' for daily (as seen in user logs)
+                             # We prioritize 'I1' but handle others if needed
+                             if c.get('interval') in ['I1', '1d']:
                                   candle = {
                                       'timestamp': datetime.fromtimestamp(int(c['ts']) / 1000),
                                       'open': float(c['open']),
@@ -70,7 +84,7 @@ class UserTrader:
                                       'close': float(c['close']),
                                       'volume': float(c.get('volume', 0))
                                   }
-                                  break
+                                  if c.get('interval') == 'I1': break # Prefer 1min
                 
                 # 1. Manage Active Trade (If any)
                 if self.active_trade and candle:
@@ -131,6 +145,7 @@ class UserTrader:
 
                 # 2. Analyze for New Signals
                 if is_index and candle:
+                    print(f"🔍 Analyzing {instrument_key} for signals (T={candle['timestamp'].strftime('%H:%M:%S')})...")
                     start_time = datetime.now()
                     signal = self.analyzer.process_tick(instrument_key, candle, is_index=True)
                     latency_ms = (datetime.now() - start_time).total_seconds() * 1000
