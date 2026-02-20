@@ -25,6 +25,8 @@ class StartTradingRequest(BaseModel):
     access_token: str
     capital: float = 100000
     trade_mode: str = "VIRTUAL"
+    DEBUG_MODE: bool = False
+    USE_AI_VALIDATION: bool = False
 
 @app.post("/start-trading")
 async def start_trading(data: StartTradingRequest):
@@ -41,7 +43,10 @@ async def start_trading(data: StartTradingRequest):
                 "access_token": data.access_token,
                 "strategy_config": {
                     "trade_mode": data.trade_mode,
-                    "capital": data.capital
+                    "capital": data.capital,
+                    "PAPER_TRADING": data.trade_mode == "PAPER" or data.trade_mode == "VIRTUAL",
+                    "DEBUG_MODE": data.DEBUG_MODE,
+                    "AI_VALIDATION": data.USE_AI_VALIDATION
                 }
             }
         }

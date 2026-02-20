@@ -78,7 +78,7 @@ async def run_replay():
             print("Replay Trader Ready.")
             # Skip background tasks
             
-    trader = ReplayTrader(user_id, "mock_token", {"PAPER_TRADING": True})
+    trader = ReplayTrader(user_id, "mock_token", {"PAPER_TRADING": True, "DEBUG_MODE": True})
     
     # 4. Run Loop
     print("\n--- STARTING REPLAY ---")

@@ -1,7 +1,9 @@
 import httpx
 import uuid
+import json
 from typing import Optional, Dict
 from app.models.trade import TradeType, TradeStatus
+from app.utils.logger import CustomLogger
 
 class OrderExecutionService:
     """
@@ -9,10 +11,11 @@ class OrderExecutionService:
     Supports PAPER_TRADING mode to bypass actual API calls.
     """
     
-    def __init__(self, access_token: str, paper_trading: bool = False):
+    def __init__(self, access_token: str, paper_trading: bool = False, user_id: str = "System"):
         self.base_url = "https://api.upstox.com/v2"
         self.access_token = access_token
         self.paper_trading = paper_trading
+        self.logger = CustomLogger(f"Exec_{user_id}")
         
         self.headers = {
             "Accept": "application/json",
@@ -38,19 +41,7 @@ class OrderExecutionService:
         
         req_id = tag or str(uuid.uuid4())[:10]
         
-        # 1. Paper Trading Simulation
-        # 1. Paper Trading Simulation
-        if self.paper_trading:
-            print(f"[PAPER] TRADE: {transaction_type} {quantity} {instrument_key} @ {order_type} {price}")
-            return {
-                "status": "success",
-                "data": {"order_id": f"PAPER_{uuid.uuid4().hex[:8]}"},
-                "simulated": True
-            }
-
-        # 2. Real API Call
-        url = f"{self.base_url}/order/place"
-        
+        # 1. Body construction
         body = {
             "quantity": quantity,
             "product": product,
@@ -64,24 +55,43 @@ class OrderExecutionService:
             "trigger_price": trigger_price,
             "is_amo": False
         }
+
+        # 1b. Paper Trading Simulation
+        if self.paper_trading:
+            self.logger.mandatory(f"[PAPER] Order PLACED: {transaction_type} {quantity} {instrument_key} @ {order_type}")
+            self.logger.debug(f"[PAPER] Order Body: {json.dumps(body)}")
+            return {
+                "status": "success",
+                "data": {"order_id": f"PAPER_{uuid.uuid4().hex[:8]}"},
+                "simulated": True
+            }
+
+        # 2. Real API Call
+        url = f"{self.base_url}/order/place"
+        self.logger.info(f"Placing Order: {transaction_type} {quantity} {instrument_key}")
+        self.logger.debug(f"Order Request [POST {url}]: {json.dumps(body)}")
         
         async with httpx.AsyncClient() as client:
             try:
                 response = await client.post(url, json=body, headers=self.headers)
                 
+                # Detailed Response Tracing
+                self.logger.debug(f"Order Response [{response.status_code}]: {response.text}")
+                
                 if response.status_code == 200:
                     resp_json = response.json()
                     if resp_json['status'] == 'success':
-                        return resp_json # contains data.order_id
+                        self.logger.mandatory(f"Order SUCCESS: {instrument_key} | OrderID: {resp_json['data']['order_id']}")
+                        return resp_json 
                     else:
-                        print(f"[ERROR] Order Rejected: {resp_json}")
+                        self.logger.error(f"Order REJECTED: {resp_json}")
                         return {"status": "error", "message": str(resp_json)}
                 else:
-                     print(f"[ERROR] API Error {response.status_code}: {response.text}")
-                     return {"status": "error", "message": response.text}
+                    self.logger.error(f"API Error {response.status_code}: {response.text}")
+                    return {"status": "error", "message": response.text}
                      
             except Exception as e:
-                print(f"[ERROR] Exception placing order: {e}")
+                self.logger.exception("Exception placing order")
                 return {"status": "error", "message": str(e)}
 
     async def cancel_order(self, order_id: str) -> bool:

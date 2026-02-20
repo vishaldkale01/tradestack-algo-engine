@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from app.models.trade import TradeType
 from app.utils.patterns import identify_patterns, is_strong_candle
 from app.utils.math_utils import calculate_alma, calculate_zscore
+from app.utils.logger import CustomLogger
 
 # -----------------------------------------------------------------------------
 # CONSTANTS & CONFIGURATION
@@ -47,6 +48,7 @@ class TrendAnalyzer:
     def __init__(self, user_id: str):
         self.user_id = user_id
         self.state: Dict[str, MarketState] = {} # instrument_key -> MarketState
+        self.logger = CustomLogger("Analyzer")
         
     def _get_state(self, symbol: str) -> MarketState:
         if symbol not in self.state:
@@ -147,7 +149,7 @@ class TrendAnalyzer:
         Returns a Signal Dict if opportunity found, else empty.
         """
         if is_index:
-            print(f"[TrendAnalyzer] Processing 1-min candle for {instrument_key}")
+            self.logger.debug(f"Processing 1-min candle for {instrument_key} (C={candle['close']})")
         
         s = self._get_state(instrument_key)
         
@@ -259,6 +261,7 @@ class TrendAnalyzer:
         zscore = c['zscore20']
         
         # --- Logic ---
+        self.logger.debug(f"Technical Context: RSI={rsi:.1f}, ADX={adx:.1f}, ALMA={alma9:.1f}, ZScore={zscore:.2f}")
         
         signal = "NEUTRAL"
         setup = ""
@@ -374,11 +377,11 @@ class TrendAnalyzer:
         # --- SciPy Z-Score Filter (Extreme Move Check) ---
         if zscore > 2.0 and signal == "BUY_CALL":
             score -= 5 # Massive over-extension, high risk of reversal
-            print(f"[FILTER] Z-Score {zscore:.2f} too high for BUY_CALL. Capping risk.")
+            self.logger.mandatory(f"Z-Score {zscore:.2f} too high for BUY_CALL. Capping risk.")
         
         if zscore < -2.0 and signal == "BUY_PUT":
             score -= 5
-            print(f"[FILTER] Z-Score {zscore:.2f} too low for BUY_PUT. Capping risk.")
+            self.logger.mandatory(f"Z-Score {zscore:.2f} too low for BUY_PUT. Capping risk.")
             
         if is_strong_candle(last_candle): score += 1
         

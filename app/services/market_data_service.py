@@ -180,15 +180,20 @@ class MarketDataService:
 
             except Exception as e:
                 print(f"❌ Exception fetching option chain: {e}")
+                # Log detailed failure for tracing
+                print(f"[DEBUG] Chain fetch attempt: Instrument={actual_key}, Expiry={expiry_date}")
         
         return {}
+
+        return subscription_keys, strike_metadata
 
     def extract_target_strikes(self, option_chain: Dict, spot_price: float, step: int = 100, smart_selection: bool = True) -> Tuple[List[str], Dict]:
         """
         Identify target strikes and return instrument_keys and metadata.
-        Enhanced with Smart Selection (Delta, POP, Spread).
+        Ensures ATM strike is ALWAYS included regardless of quality filters.
         """
         if not option_chain or 'data' not in option_chain or not option_chain['data']:
+            print("[WARN] extract_target_strikes: Option chain data is empty.")
             return [], {}
 
         chain_data = option_chain['data']
@@ -220,12 +225,18 @@ class MarketDataService:
             if entry['put_options']:
                 puts[strike_price] = entry['put_options']
 
-        # Determine Target Strikes
+        # Determine ATM Strike (The absolute fallback)
+        atm_strike = round(spot_price / step) * step
+        
+        subscription_keys = []
+        strike_metadata = {"pcr": 0.0, "strikes": {}}
+        
+        # Determine Target strikes via Smart Selection
+        target_ce_strike = None
+        target_pe_strike = None
+        
         if smart_selection:
-            # Find strikes closest to Delta 0.5 for CE and -0.5 for PE
-            target_ce_strike = None
             min_ce_delta_diff = 1.0
-            target_pe_strike = None
             min_pe_delta_diff = 1.0
             
             for strike, opt in calls.items():
@@ -241,29 +252,13 @@ class MarketDataService:
                     if abs(abs(delta) - 0.5) < min_pe_delta_diff:
                         min_pe_delta_diff = abs(abs(delta) - 0.5)
                         target_pe_strike = strike
-            
-            # If smart selection fails to find quality strikes, fallback to distance-based
-            target_strikes = []
-            if target_ce_strike: target_strikes.append(target_ce_strike)
-            if target_pe_strike: target_strikes.append(target_pe_strike)
-            
-            if not target_strikes:
-                atm_strike = round(spot_price / step) * step
-                target_strikes = [atm_strike]
-        else:
-            atm_strike = round(spot_price / step) * step
-            target_strikes = [atm_strike - step, atm_strike, atm_strike + step]
+
+        # Map to track added strikes to avoid duplicates
+        added_keys = set()
         
-        subscription_keys = []
-        strike_metadata = {"pcr": 0.0, "strikes": {}}
-        total_call_oi = 0
-        total_put_oi = 0
-
-        for strike in calls:
-            total_call_oi += calls[strike]['market_data'].get('oi', 0)
-            if strike in puts:
-                total_put_oi += puts[strike]['market_data'].get('oi', 0)
-
+        # PCR Calculation (Global for the chain)
+        total_call_oi = sum(opt['market_data'].get('oi', 0) for opt in calls.values())
+        total_put_oi = sum(opt['market_data'].get('oi', 0) for opt in puts.values())
         strike_metadata['pcr'] = total_put_oi / total_call_oi if total_call_oi > 0 else 0
         strike_metadata['total_call_oi'] = total_call_oi
         strike_metadata['total_put_oi'] = total_put_oi
@@ -273,23 +268,37 @@ class MarketDataService:
             data_map = calls if opt_type == "CE" else puts
             if strike in data_map:
                 opt = data_map[strike]
-                subscription_keys.append(opt['instrument_key'])
+                key = opt['instrument_key']
+                if key not in added_keys:
+                    subscription_keys.append(key)
+                    added_keys.add(key)
+                
                 strike_metadata['strikes'][f"{strike}_{opt_type}"] = {
-                    "instrument_key": opt['instrument_key'],
-                    "ltp": opt['market_data']['ltp'],
-                    "oi": opt['market_data']['oi'],
-                    "type": opt_type, "strike": strike,
+                    "instrument_key": key,
+                    "ltp": opt['market_data'].get('ltp', 0),
+                    "oi": opt['market_data'].get('oi', 0),
+                    "type": opt_type, 
+                    "strike": strike,
                     "delta": opt['option_greeks'].get('delta')
                 }
 
+        # Priority 1: Smart Selected Strikes
         if smart_selection:
             if target_ce_strike: add_opt(target_ce_strike, "CE")
             if target_pe_strike: add_opt(target_pe_strike, "PE")
-        else:
-            for strike in target_strikes:
+        
+        # Priority 2: ATM Strike (CRITICAL FALLBACK)
+        # Always ensure ATM CE and PE are in the map, even if not P1
+        add_opt(atm_strike, "CE")
+        add_opt(atm_strike, "PE")
+        
+        # Priority 3: Surround ATM if not smart selection
+        if not smart_selection:
+            for strike in [atm_strike - step, atm_strike + step]:
                 add_opt(strike, "CE")
                 add_opt(strike, "PE")
-                
+
+        print(f"[DEBUG] Extracted {len(strike_metadata['strikes'])} strikes. ATM: {atm_strike}")
         return subscription_keys, strike_metadata
 
     async def get_market_status(self, instrument_key: str = "NSE_INDEX|Nifty Bank") -> float:
@@ -343,8 +352,13 @@ class MarketDataService:
                     if "data" in data and "candles" in data["data"]:
                         candles = []
                         for c in data["data"]["candles"]:
+                            # ISO format from Upstox might be TZ-aware, strip it for consistency with live data
+                            dt = datetime.fromisoformat(c[0])
+                            if dt.tzinfo:
+                                dt = dt.replace(tzinfo=None)
+                                
                             candles.append({
-                                'timestamp': datetime.fromisoformat(c[0]),
+                                'timestamp': dt,
                                 'open': float(c[1]),
                                 'high': float(c[2]),
                                 'low': float(c[3]),

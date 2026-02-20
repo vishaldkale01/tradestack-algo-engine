@@ -14,6 +14,7 @@ from app.models.trade import VirtualTrade, TradeType, TradeStatus
 from app.services.order_execution_service import OrderExecutionService
 from app.services.audit_logger import AuditLogger
 from app.services.ai_validator import AIValidator
+from app.utils.logger import CustomLogger
 
 class UserTrader:
     def __init__(self, user_id: str, access_token: str, config: dict):
@@ -29,7 +30,7 @@ class UserTrader:
         
         # Execution Service (Paper Trading by default if not specified)
         is_paper = config.get("PAPER_TRADING", True)
-        self.execution_service = OrderExecutionService(access_token, paper_trading=is_paper)
+        self.execution_service = OrderExecutionService(access_token, paper_trading=is_paper, user_id=user_id)
         
         self.is_active = False
         self.bg_tasks = []
@@ -40,6 +41,10 @@ class UserTrader:
         self.ai_validator = AIValidator()
         self.active_trade: Optional[ActiveTradeContext] = None
         self.strike_map: Dict[str, str] = {} # "45000_CE" -> "NSE_FO|BANKNIFTY..."
+        
+        # Logging Setup
+        self.logger = CustomLogger("Trader", debug_enabled=self.config.get("DEBUG_MODE", False))
+        self.analyzer.logger.set_debug(self.config.get("DEBUG_MODE", False))
 
     async def on_market_data(self, message):
         """Callback from WebSocket"""
@@ -52,29 +57,47 @@ class UserTrader:
                 instrument_key = instrument_key.replace(':', '|')
                 is_index = "INDEX" in instrument_key
                 
-                # V3 SDK Nesting: ff might contain 'indexFF' or 'marketFF'
-                ff = feed.get('ff', {})
+                # 1. Robust LTP Extraction from V3 SDK Nesting
+                ltp = 0
+                
+                # Case A: Top-level LTPC (most common for pure price updates)
+                if 'ltpc' in feed:
+                    ltp = feed['ltpc'].get('ltp', feed['ltpc'].get('cp', 0))
+                
+                # Case B: Inside FullFeed (handle both SDK aliases 'ff' and 'fullFeed')
+                ff = feed.get('ff', feed.get('fullFeed', {}))
+                inner_ff = {}
                 if 'indexFF' in ff:
-                    ff = ff['indexFF']
+                    inner_ff = ff['indexFF']
                 elif 'marketFF' in ff:
-                    ff = ff['marketFF']
+                    inner_ff = ff['marketFF']
                 
-                ltpc = ff.get('ltpc', {})
-                ltp = ltpc.get('ltp', ltpc.get('cp', 0))
+                if not ltp and inner_ff:
+                    ltpc = inner_ff.get('ltpc', {})
+                    ltp = ltpc.get('ltp', ltpc.get('cp', 0))
                 
-                if is_index:
-                    print(f"[DATA] Index Tick: {instrument_key} @ {ltp}")
+                # Case C: Inside OptionChain (handle both 'oc' and 'optionChain')
+                oc = feed.get('oc', feed.get('optionChain', {}))
+                if not ltp and oc:
+                    ltpc = oc.get('ltpc', {})
+                    ltp = ltpc.get('ltp', ltpc.get('cp', 0))
                 
-                if not ltp: continue
+                if is_index and ltp > 0:
+                    self.logger.debug(f"Received Index Tick: {instrument_key} @ {ltp}")
                 
-                # Extract Candle Data for Analyzer
+                if not ltp or ltp == 0:
+                    # Only log skipping if we've tried all sources
+                    self.logger.debug(f"Skipping {instrument_key}: Price is 0 (Market Closed or Initializing)")
+                    continue
+                
+                # 2. Extract Candle Data for Analyzer (Usually in ff)
                 candle = None
-                if 'marketOHLC' in ff:
-                    ohlc_data = ff['marketOHLC'].get('ohlc', [])
+                target_ff = inner_ff if inner_ff else ff
+                if 'marketOHLC' in target_ff:
+                    ohlc_data = target_ff['marketOHLC'].get('ohlc', [])
                     if ohlc_data:
                         for c in ohlc_data:
-                             # interval 'I1' for 1min, '1d' for daily (as seen in user logs)
-                             # We prioritize 'I1' but handle others if needed
+                             # interval 'I1' for 1min, '1d' for daily
                              if c.get('interval') in ['I1', '1d']:
                                   candle = {
                                       'timestamp': datetime.fromtimestamp(int(c['ts']) / 1000),
@@ -96,12 +119,10 @@ class UserTrader:
                      )
                      
                      if actions:
-                        print(f"[TRADE] Trade Update ({self.user_id}): {actions}")
+                        self.logger.info(f"Trade Update ({self.user_id}): {actions}")
                         
                         if "update_sl" in actions:
                             # Update SL Order logic (simulated or real modifiers)
-                            # For MVP: If we had a real SL-M order, we would modify it here.
-                            # self.execution_service.modify_order(...)
                             pass
                             
                         if actions.get("action") == "EXIT_ALL":
@@ -110,14 +131,14 @@ class UserTrader:
                             
                             # Execute Exit Order
                             exit_resp = await self.execution_service.place_order(
-                                instrument_key=self.active_trade.trade.symbol, # We tracked symbol/key
-                                transaction_type="SELL", # Assuming BUY entry
+                                instrument_key=self.active_trade.trade.symbol, 
+                                transaction_type="SELL", 
                                 quantity=self.active_trade.trade.quantity,
                                 order_type="MARKET",
                                 tag="EXIT"
                             )
                             
-                            # Calculate PnL (Approx based on LTP, real PnL comes from fills)
+                            # Calculate PnL
                             entry = self.active_trade.entry_price
                             pnl = (price - entry) if self.active_trade.trade.tradeType == TradeType.CALL else (entry - price)
                             pnl_amt = pnl * self.active_trade.trade.quantity
@@ -137,38 +158,39 @@ class UserTrader:
                                 upsert=True
                             )
                             
-                            print(f"[EXIT] Trade CLOSED ({reason}) PnL: {pnl_amt} | OrderID: {exit_resp.get('data', {}).get('order_id')}")
+                            self.logger.mandatory(f"EXIT Trade CLOSED ({reason}) PnL: {pnl_amt} | OrderID: {exit_resp.get('data', {}).get('order_id')}")
                             
                             self.active_trade = None
                      
                      continue
 
                 # 2. Analyze for New Signals
-                if is_index and candle:
-                    print(f"🔍 Analyzing {instrument_key} for signals (T={candle['timestamp'].strftime('%H:%M:%S')})...")
-                    start_time = datetime.now()
-                    signal = self.analyzer.process_tick(instrument_key, candle, is_index=True)
-                    latency_ms = (datetime.now() - start_time).total_seconds() * 1000
-                    
-                    if signal:
-                        # Log Signal for Audit
-                        db = await get_database()
-                        await db.signals.insert_one({
-                            "user_id": self.user_id,
-                            "timestamp": datetime.now(),
-                            "instrument": instrument_key,
-                            "candle": candle,
-                            "signal_data": signal,
-                            "latency_ms": latency_ms
-                        })
+                if is_index:
+                    if candle:
+                        self.logger.info(f"🔍 Analyzing {instrument_key} for signals (T={candle['timestamp'].strftime('%H:%M:%S')})...")
+                        start_time = datetime.now()
+                        signal = self.analyzer.process_tick(instrument_key, candle, is_index=True)
+                        latency_ms = (datetime.now() - start_time).total_seconds() * 1000
                         
-                        if signal.get("signal") in ["BUY_CALL", "BUY_PUT"]:
-                            await self.handle_signal(signal)
+                        if signal:
+                            # Log Signal for Audit
+                            db = await get_database()
+                            await db.signals.insert_one({
+                                "user_id": self.user_id,
+                                "timestamp": datetime.now(),
+                                "instrument": instrument_key,
+                                "candle": candle,
+                                "signal_data": signal,
+                                "latency_ms": latency_ms
+                            })
+                            
+                            if signal.get("signal") in ["BUY_CALL", "BUY_PUT"]:
+                                await self.handle_signal(signal)
+                    else:
+                        self.logger.debug(f"Skipping {instrument_key}: No OHLC candle data in this tick.")
 
         except Exception as e:
-            print(f"Error in on_market_data: {e}")
-            import traceback
-            traceback.print_exc()
+            self.logger.exception("Error in on_market_data")
 
     async def handle_signal(self, signal: dict):
         """Callback when trend_analyzer finds a setup"""
@@ -177,12 +199,12 @@ class UserTrader:
         # Risk Check
         can_trade, reason = await self.risk_engine.can_trade()
         if not can_trade:
-             print(f"[WARN] Signal REJECTED (Risk): {signal['signal']} | Reason: {reason}")
+             self.logger.mandatory(f"Signal REJECTED (Risk): {signal['signal']} | Reason: {reason}")
              return
              
         # AI Validation (Optional)
         if self.config.get("USE_AI_VALIDATION", False):
-            print(f"[AI] Requesting Validation for {signal['signal']}...")
+            self.logger.info(f"[AI] Requesting Validation for {signal['signal']}...")
             # Prepare context for AI
             symbol_index = "NSE_INDEX|Nifty Bank" # Default for now
             state = self.analyzer._get_state(symbol_index)
@@ -216,14 +238,14 @@ class UserTrader:
             
             is_ok, ai_reason = await self.ai_validator.validate_signal(ai_context)
             if not is_ok:
-                print(f"[AI_VETO] Signal Rejected by AI: {ai_reason}")
+                self.logger.mandatory(f"[AI_VETO] Signal Rejected by AI: {ai_reason}")
                 await self.audit_log.log("AI_SIGNAL_VETO", level="WARN", details={
                     "signal": signal,
                     "reason": ai_reason
                 })
                 return
             else:
-                print(f"[AI_PASS] AI Approved signal: {ai_reason}")
+                self.logger.info(f"[AI_PASS] AI Approved signal: {ai_reason}")
         
         # 1. Identify Option Strike (ATM)
         target_strike = round(signal['entry_price'] / 100) * 100
@@ -233,27 +255,27 @@ class UserTrader:
         instrument_key_to_trade = self.strike_map.get(strike_key)
         
         if not instrument_key_to_trade:
-             # Fallback: Construct it if map is empty (though loop should populate it)
-             # This is a bit risky but better than failing if loop just started
-             print(f"[WARN] Strike {strike_key} not in map, constructing pseudo key")
-             instrument_key_to_trade = f"NSE_FO|BANKNIFTY_{target_strike}_{option_type}"
+             self.logger.error(f"Strike {strike_key} NOT FOUND in strike map. Aborting Trade.")
+             return
         
         # 2. Place Broker Order
         qty = 15 # Freeze qty
         txn_type = "BUY"
         
-        print(f"[SIGNAL] {signal['signal']} @ {signal['entry_price']}")
+        self.logger.mandatory(f"SIGNAL: {signal['signal']} @ {signal['entry_price']} | Trading: {instrument_key_to_trade}")
         
         # Execute
         order_resp = await self.execution_service.place_order(
-            instrument_key=instrument_key_to_trade, # This needs to be real
+            instrument_key=instrument_key_to_trade, 
             transaction_type=txn_type,
             quantity=qty,
             order_type="MARKET",
             tag="ENTRY"
         )
+        print(f"order responce {order_resp}")
         
         if order_resp.get("status") == "error":
+            print(f"order_resp : {order_resp}")
             print(f"[ERROR] Order Execution Failed: {order_resp.get('message')}")
             return
 
@@ -371,7 +393,7 @@ class UserTrader:
                 await asyncio.sleep(300)
                 
             except Exception as e:
-                print(f"[ERROR] Option Chain Loop Error: {e}")
+                self.logger.exception("Option Chain Loop Error")
                 await asyncio.sleep(60)
 
     async def start(self):

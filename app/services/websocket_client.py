@@ -5,6 +5,7 @@ import threading
 import websocket
 import upstox_client
 from upstox_client.rest import ApiException
+from app.utils.logger import CustomLogger
 
 # ----------------------------------------------------------------------
 # WebSocket V3 Session Patch: Fixes the 403 Forbidden Handshake
@@ -76,6 +77,9 @@ class UpstoxWebSocket:
         self.user_id = user_id
         self.config = config or {}
         self.on_data_callback = on_data_callback
+        
+        # Logging Setup
+        self.logger = CustomLogger("WS", debug_enabled=self.config.get("DEBUG_MODE", False))
 
         if self.access_token:
              print(f"[DEBUG] UpstoxWebSocket initialized for {user_id}. Token len={len(self.access_token)}")
@@ -103,12 +107,16 @@ class UpstoxWebSocket:
             feeds = message.get("feeds", {})
             
             if not feeds:
+                self.logger.debug(f"Received empty feed message: {message}")
                 return
+            
+            # Robust Logging
+            self.logger.debug(f"Raw Feed received ({len(feeds)} symbols)")
 
             # Default logging for pulse check
             if feeds:
                  first_key = list(feeds.keys())[0] if feeds else "N/A"
-                 print(f"[WS] Tick Received: {len(feeds)} instruments (e.g. {first_key}) ={}")
+                 self.logger.mandatory(f"Tick Received for {len(feeds)} instruments (e.g. {first_key})  feed :{feeds}")
 
             # If a callback is registered, pass the data asynchronously
             if self.on_data_callback and self.loop:
@@ -120,11 +128,11 @@ class UpstoxWebSocket:
                 print(f"[WARN] WebSocket received data but event loop is not captured!")
                 
         except Exception as e:
-            print(f"[ERROR] Error processing message: {e}")
+            self.logger.exception("Error processing message")
 
     def on_open(self):
         """Called when WebSocket connection opens"""
-        print(f"[OK] WebSocket Connected for {self.user_id}")
+        self.logger.mandatory(f"WebSocket Connected for {self.user_id}")
         self.is_connected = True
         
         # Subscribe to initial instruments
@@ -133,13 +141,13 @@ class UpstoxWebSocket:
 
     def on_error(self, error):
         """Called when an error occurs"""
-        print(f"[ERROR] WebSocket error: {error}")
+        self.logger.error(f"WebSocket error: {error}")
         if "403" in str(error):
-            print("[HINT] 403 Forbidden often happens after hours or with invalid subscription permissions." , error)
+            self.logger.mandatory("[HINT] 403 Forbidden often happens after hours or with invalid subscription permissions.")
 
     def on_close(self, close_code, reason):
         """Called when WebSocket connection closes"""
-        print(f"[WS] WebSocket closed (Code: {close_code}, Reason: {reason})")
+        self.logger.mandatory(f"WebSocket closed (Code: {close_code}, Reason: {reason})")
 
     # ----------------------------------------------------------------------
     # Initialize streamer (replaces load_proto + get_market_feed_url)
@@ -167,7 +175,7 @@ class UpstoxWebSocket:
                 else:
                     print(f"[WARN] Authorization response did not contain link. Falling back to SDK default.")
             except Exception as e:
-                print(f"[ERROR] Failed to fetch WebSocket authorization: {e}. Handshake might fail with 403.")
+                self.logger.exception("Failed to fetch WebSocket authorization. Handshake might fail with 403.")
 
             # 2. INITIALIZE CUSTOM STREAMER
             self.streamer = AuthorizedMarketDataStreamerV3(api_client, authorized_url=authorized_url)
@@ -203,9 +211,9 @@ class UpstoxWebSocket:
                 await asyncio.sleep(1)
                 
         except ApiException as e:
-            print(f"[ERROR] API Exception: {e}")
+            self.logger.exception("Upstox API Exception")
         except Exception as e:
-            print(f"[ERROR] Connection error: {e}")
+            self.logger.exception("WebSocket connection error")
 
     # ----------------------------------------------------------------------
     # Stop WebSocket Connection
@@ -227,18 +235,18 @@ class UpstoxWebSocket:
         if self.streamer and instruments:
             try:
                 self.streamer.subscribe(instruments, mode)
-                print(f"[WS] Subscribed to {len(instruments)} instruments")
+                self.logger.info(f"[WS] Subscribed to {len(instruments)} instruments: {instruments}")
             except Exception as e:
-                print(f"[ERROR] Subscribe Error: {e}")
+                self.logger.exception("WebSocket Subscribe Error")
 
     def unsubscribe(self, instruments: list):
         """Unsubscribe from instruments"""
         if self.streamer and instruments:
             try:
                 self.streamer.unsubscribe(instruments)
-                print(f"[WS] Unsubscribed from {len(instruments)} instruments")
+                self.logger.info(f"[WS] Unsubscribed from {len(instruments)} instruments: {instruments}")
             except Exception as e:
-                print(f"[ERROR] Unsubscribe Error: {e}")
+                self.logger.exception("WebSocket Unsubscribe Error")
 
 
 # ----------------------------------------------------------------------
