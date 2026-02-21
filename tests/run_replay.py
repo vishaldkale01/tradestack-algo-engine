@@ -1,6 +1,14 @@
 import asyncio
 import pandas as pd
-import yfinance as yf
+import json
+import os
+import sys
+
+# Automatically add project root to sys.path to avoid ModuleNotFoundError
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if project_root not in sys.path:
+    sys.path.append(project_root)
+
 from datetime import datetime, timedelta
 from app.services.replay_service import MarketReplayService
 from app.services.mock_services import MockMarketDataService, MockExecutionService
@@ -8,34 +16,66 @@ from app.services.trend_analyzer import TrendAnalyzer
 from app.services.risk_engine import RiskEngine
 from app.services.trade_lifecycle_manager import ActiveTradeContext
 from app.models.trade import TradeType, TradeStatus, VirtualTrade
+from app.utils.logger import CustomLogger
+from app.services.audit_logger import AuditLogger
 
 # Simple Replay Logic
-async def run_replay():
-    print("Fetching History (Bank Nifty)...")
+async def run_replay(use_local=True):
+    print(f"Fetching History (Bank Nifty) - Mode: {'LOCAL_JSON' if use_local else 'YFINANCE'}...")
     
-    # 1. Load Data (YFinance ^NSEBANK)
-    # 5 days, 1m interval
-    ticker = yf.Ticker("^NSEBANK")
-    df = ticker.history(period="5d", interval="1m")
-    
-    if df.empty:
-        print("No data fetched.")
-        return
-
-    # Convert to list of dicts
     candles = []
-    for idx, row in df.iterrows():
-        # idx is Timestamp (tz-aware usually)
-        # remove tz for simplicity
-        ts = idx.replace(tzinfo=None)
-        candles.append({
-            "timestamp": ts,
-            "open": row['Open'],
-            "high": row['High'],
-            "low": row['Low'],
-            "close": row['Close'],
-            "volume": row['Volume']
-        })
+    
+    if use_local:
+        # Load from ref/historicalCandle.json
+        json_path = os.path.join("ref", "historicalCandle.json")
+        if not os.path.exists(json_path):
+            print(f"Error: {json_path} not found.")
+            return
+
+        with open(json_path, 'r') as f:
+            raw_data = json.load(f)
+            
+        if "data" in raw_data and "candles" in raw_data["data"]:
+            raw_candles = raw_data["data"]["candles"]
+            # Upstox candles are usually in descending order (newest first).
+            # We need them in ascending order for replay.
+            raw_candles.sort(key=lambda x: x[0])
+            
+            for c in raw_candles:
+                # Format: [timestamp, open, high, low, close, volume, oi]
+                dt = datetime.fromisoformat(c[0])
+                # Remove timezone for replay consistency
+                if dt.tzinfo:
+                    dt = dt.replace(tzinfo=None)
+                    
+                candles.append({
+                    "timestamp": dt,
+                    "open": float(c[1]),
+                    "high": float(c[2]),
+                    "low": float(c[3]),
+                    "close": float(c[4]),
+                    "volume": float(c[5])
+                })
+    else:
+        # Fallback to YFinance
+        import yfinance as yf
+        ticker = yf.Ticker("^NSEBANK")
+        df = ticker.history(period="5d", interval="1m")
+        
+        if df.empty:
+            print("No data fetched from YFinance.")
+            return
+
+        for idx, row in df.iterrows():
+            ts = idx.replace(tzinfo=None)
+            candles.append({
+                "timestamp": ts,
+                "open": row['Open'],
+                "high": row['High'],
+                "low": row['Low'],
+                "close": row['Close'],
+                "volume": row['Volume']
+            })
         
     print(f"Loaded {len(candles)} candles.")
     
@@ -73,6 +113,10 @@ async def run_replay():
             self.active_trade = None
             self.strike_map = {}
             self.is_active = True
+            
+            # FIXED: Add missing attributes
+            self.logger = CustomLogger("ReplayTrader", debug_enabled=True)
+            self.audit_log = AuditLogger(uid)
             
         async def start(self):
             print("Replay Trader Ready.")
@@ -148,9 +192,16 @@ async def run_replay():
             signal = analyzer.process_tick("NSE_INDEX|BankNifty", candle, is_index=True)
             
             if signal and signal.get("signal") in ["BUY_CALL", "BUY_PUT"] and not trader.active_trade:
-                 # Handle Signal
-                 print(f"[{current_time.time()}] SIGNAL: {signal.get('signal')} Score: {signal.get('confidence')}")
-                 await trader.handle_signal(signal)
+                  # Handle Signal
+                  print(f"[{current_time.time()}] SIGNAL: {signal.get('signal')} Score: {signal.get('confidence')}")
+                  
+                  # Pre-populate strike map for the replay (dummy index -> mock option mapping)
+                  target_strike = round(candle['close'] / 100) * 100
+                  option_type = "CE" if "CALL" in signal.get("signal") else "PE"
+                  strike_key = f"{target_strike}_{option_type}"
+                  trader.strike_map[strike_key] = f"MOCK_OPT_{strike_key}"
+                  
+                  await trader.handle_signal(signal)
                  
     except Exception as e:
         import traceback
