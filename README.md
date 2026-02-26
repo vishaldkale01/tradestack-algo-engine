@@ -45,7 +45,12 @@ The system pre-warms with 5 days of historical data to ensure indicator accuracy
 
 ## 4. Execution Engine
 
-### 4.1 Order Lifecycle
+### 4.1 Execution Modes
+The system supports two distinct trading environments, configurable per user session:
+- **Virtual (Paper) Trading**: Executes the full strategy logic, calculates PnL, and updates the dashboard, but skips the final Upstox API order placement. Ideal for forward-testing.
+- **Live Trading**: Executes real orders directly with the Upstox broker API using the user's OAuth access token.
+
+### 4.2 Order Lifecycle
 The engine uses a State Machine to manage trades:
 1.  **`PENDING_ENTRY`**: Signal detected, strike selected (ATM).
 2.  **`OPEN`**: Order filled. Target and Initial SL are calculated based on ATR volatility.
@@ -59,7 +64,7 @@ The engine uses a State Machine to manage trades:
 ---
 
 ## 5. Risk Management (`RiskEngine`)
-To prevent catastrophic losses, the system integrates with **Redis**:
+To prevent catastrophic losses and manage exposure, the system integrates with **Redis** and implements several safety nets:
 - **Daily Loss Limit**: Automatically locks trading if the cumulative loss exceeds the threshold.
 - **Max Trades**: Limits the number of trades per day to prevent revenge trading.
 - **State Persistence**: Unlike in-memory variables, Redis state survives application restarts.

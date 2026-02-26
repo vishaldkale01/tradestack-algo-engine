@@ -41,10 +41,13 @@ class UserTrader:
         self.ai_validator = AIValidator()
         self.active_trade: Optional[ActiveTradeContext] = None
         self.strike_map: Dict[str, str] = {} # "45000_CE" -> "NSE_FO|BANKNIFTY..."
+        # Target Index (Default to Bank Nifty if not in config)
+        self.target_symbol = self.config.get("target_symbol", "NSE_INDEX|Nifty Bank")
         
         # Logging Setup
         self.logger = CustomLogger("Trader", debug_enabled=self.config.get("DEBUG_MODE", False))
         self.analyzer.logger.set_debug(self.config.get("DEBUG_MODE", False))
+        self.logger.info(f"Initialized Trader for {user_id} with Target Symbol: {self.target_symbol}")
 
     async def on_market_data(self, message):
         """Callback from WebSocket"""
@@ -99,6 +102,12 @@ class UserTrader:
                         for c in ohlc_data:
                              # interval 'I1' for 1min, '1d' for daily
                              if c.get('interval') in ['I1', '1d']:
+                                  # Safety check: Ensure all OHLC keys exist and are not None
+                                  required_keys = ['open', 'high', 'low', 'close', 'ts']
+                                  if not all(key in c and c[key] is not None for key in required_keys):
+                                      self.logger.debug(f"Skipping incomplete candle data for {instrument_key}: {c}")
+                                      continue
+
                                   candle = {
                                       'timestamp': datetime.fromtimestamp(int(c['ts']) / 1000),
                                       'open': float(c['open']),
@@ -167,7 +176,7 @@ class UserTrader:
                 # 2. Analyze for New Signals
                 if is_index:
                     if candle:
-                        self.logger.info(f"🔍 Analyzing {instrument_key} for signals (T={candle['timestamp'].strftime('%H:%M:%S')})...")
+                        self.logger.debug(f"🔍 Analyzing {instrument_key} for signals (T={candle['timestamp'].strftime('%H:%M:%S')})...")
                         start_time = datetime.now()
                         signal = self.analyzer.process_tick(instrument_key, candle, is_index=True)
                         latency_ms = (datetime.now() - start_time).total_seconds() * 1000
@@ -206,7 +215,7 @@ class UserTrader:
         if self.config.get("USE_AI_VALIDATION", False):
             self.logger.info(f"[AI] Requesting Validation for {signal['signal']}...")
             # Prepare context for AI
-            symbol_index = "NSE_INDEX|Nifty Bank" # Default for now
+            symbol_index = self.target_symbol 
             state = self.analyzer._get_state(symbol_index)
             
             # Enrich context with PCR Trend and 5m Bias
@@ -309,8 +318,8 @@ class UserTrader:
 
     async def update_option_chain_loop(self):
         """Periodic task to fetch Option Chain and update subscriptions"""
-        print("[INFO] Starting Option Chain Loop")
-        symbol_index = "NSE_INDEX|Nifty Bank" # Default target
+        print(f"[INFO] Starting Option Chain Loop for {self.target_symbol}")
+        symbol_index = self.target_symbol
         
         while self.is_active:
             try:
@@ -401,12 +410,14 @@ class UserTrader:
         if self.is_active:
             return
         
-        print(f"[START] Starting trading for user {self.user_id}")
+        print(f"[START] Starting trading for user {self.user_id} (Target: {self.target_symbol})")
         self.is_active = True
         await self.audit_log.log("TRADING_SESSION_START", details=self.config)
         
         # 0. Canonical Key Discovery (Auth Source)
-        await self.market_data_service.discover_canonical_keys(["Nifty Bank", "Nifty 50"])
+        # Only discover the target symbol to minimize overhead
+        target_name = self.target_symbol.split("|")[-1] if "|" in self.target_symbol else self.target_symbol
+        await self.market_data_service.discover_canonical_keys([target_name])
         
         # Initialize WebSocket for this user
         # Pass callback
@@ -419,8 +430,7 @@ class UserTrader:
 
         # 0. Warmup with Historical Data (Index Only)
         try:
-             # Default is Bank Nifty for now
-             symbol_index = "NSE_INDEX|Nifty Bank" 
+             symbol_index = self.target_symbol 
              print(f"[WAIT] Warming up indicators for {symbol_index}...")
              history = await self.market_data_service.fetch_historical_data(symbol_index, "1minute", days=10)
              if history:

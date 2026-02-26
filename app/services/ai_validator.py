@@ -27,7 +27,7 @@ class AIValidator:
 
         # Prepare Prompt with Chain-of-Thought
         prompt = f"""
-        Act as a professional high-frequency Bank Nifty scalper with 15 years of experience.
+        Act as a professional high-frequency {context.get('instrument', 'Bank Nifty')} scalper with 15 years of experience.
         Your task is to provide a final 'Veto' or 'Approval' for an incoming trade signal.
 
         ### SIGNAL DATA:

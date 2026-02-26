@@ -86,10 +86,12 @@ class UpstoxWebSocket:
         else:
              print(f"[ERROR] UpstoxWebSocket: Token for {user_id} is EMPTY!")
 
-        self.symbols = self.config.get("symbols", [
-            "NSE_INDEX|Nifty Bank",
-            "NSE_INDEX|Nifty 50",
-        ])
+        # Default to a single symbol (Bank Nifty) for optimized performance as requested.
+        # Can be overridden via config['symbols'] (list) or config['target_symbol'] (string)
+        self.symbols = self.config.get("symbols")
+        if not self.symbols:
+            target = self.config.get("target_symbol", "NSE_INDEX|Nifty Bank")
+            self.symbols = [target]
 
         self.streamer = None
         self._initialized = False
@@ -116,14 +118,17 @@ class UpstoxWebSocket:
             # Default logging for pulse check
             if feeds:
                  first_key = list(feeds.keys())[0] if feeds else "N/A"
-                 self.logger.mandatory(f"Tick Received for {len(feeds)} instruments (e.g. {first_key})  feed :{feeds}")
+                 self.logger.debug(f"Tick Received for {len(feeds)} instruments (e.g. {first_key})")
 
             # If a callback is registered, pass the data asynchronously
             if self.on_data_callback and self.loop:
-                # Thread-safe dispatch to the main event loop
-                self.loop.call_soon_threadsafe(
-                    lambda: asyncio.create_task(self.on_data_callback(message))
-                )
+                if self.loop.is_running():
+                    # Thread-safe dispatch to the main event loop
+                    self.loop.call_soon_threadsafe(
+                        lambda: asyncio.create_task(self.on_data_callback(message))
+                    )
+                else:
+                    self.logger.debug("Skipping message: Event loop is not running.")
             elif not self.loop:
                 print(f"[WARN] WebSocket received data but event loop is not captured!")
                 
@@ -132,7 +137,7 @@ class UpstoxWebSocket:
 
     def on_open(self):
         """Called when WebSocket connection opens"""
-        self.logger.mandatory(f"WebSocket Connected for {self.user_id}")
+        self.logger.debug(f"WebSocket Connected for {self.user_id}")
         self.is_connected = True
         
         # Subscribe to initial instruments

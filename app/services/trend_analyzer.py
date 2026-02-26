@@ -261,8 +261,6 @@ class TrendAnalyzer:
         zscore = c['zscore20']
         
         # --- Logic ---
-        self.logger.debug(f"Technical Context: RSI={rsi:.1f}, ADX={adx:.1f}, ALMA={alma9:.1f}, ZScore={zscore:.2f}")
-        
         signal = "NEUTRAL"
         setup = ""
         score = 0
@@ -278,14 +276,18 @@ class TrendAnalyzer:
         patterns = identify_patterns(candles, key_levels=levels)
         
         # Strategy 1: Trend Pullback w/ Pattern
-        # Pre-req: ADX > 20 (Trend exists)
-        if adx > 20: 
+        # Pre-req: ADX >= 20 (Trend exists)
+        rejection_reason = "No Trend (ADX < 20)" if adx < 20 else "No Setup/Pattern"
+        
+        if adx >= 20: 
             if is_uptrend:
                 # Hammer or Bullish Engulfing
                 if patterns['is_bullish_engulfing'] or patterns['is_hammer']:
                     # Validation: Must be near EMA 9/21 (Value Area)
-                    # We give much higher score if Hammer is actually REJECTING the level
-                    if patterns.get('ham_at_level') or patterns['is_bullish_engulfing']:
+                    # Phase 2: Volume Confirmation (1.5x Multiplier)
+                    if patterns['volume_ratio'] < 1.5:
+                        rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
+                    elif patterns.get('ham_at_level') or patterns['is_bullish_engulfing']:
                         signal = "BUY_CALL"
                         setup = "TREND_PULLBACK"
                         score += 4 # increased from 3
@@ -296,7 +298,9 @@ class TrendAnalyzer:
 
             elif is_downtrend:
                 if patterns['is_bearish_engulfing'] or patterns['is_shooting_star']:
-                     if patterns.get('ss_at_level') or patterns['is_bearish_engulfing']:
+                     if patterns['volume_ratio'] < 1.5:
+                        rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
+                     elif patterns.get('ss_at_level') or patterns['is_bearish_engulfing']:
                         signal = "BUY_PUT"
                         setup = "TREND_PULLBACK"
                         score += 4
@@ -336,8 +340,56 @@ class TrendAnalyzer:
                  setup = "ST_REVERSAL"
                  score += 2
 
+        # Strategy 4: Inside Bar Breakout
+        # Previous candle was an Inside Bar, current candle breaks out in trend direction
+        if len(candles) >= 3 and signal == "NEUTRAL":
+            prev_candle = candles[-2]
+            mother_candle = candles[-3]
+            
+            # Check if previous was inside bar
+            if prev_candle['high'] < mother_candle['high'] and prev_candle['low'] > mother_candle['low']:
+                if is_uptrend and current_price > mother_candle['high']: # Broke mother bar high
+                    if patterns['strong_candle'] == "STRONG_BULL" or patterns.get('has_volume_support'):
+                        signal = "BUY_CALL"
+                        setup = "INSIDE_BAR_BREAKOUT"
+                        score += 4
+                        if tf5_trend == "BULLISH": score += 2
+                        elif tf5_trend == "BEARISH": score -= 2
+                
+                elif is_downtrend and current_price < mother_candle['low']: # Broke mother bar low
+                    if patterns['strong_candle'] == "STRONG_BEAR" or patterns.get('has_volume_support'):
+                        signal = "BUY_PUT"
+                        setup = "INSIDE_BAR_BREAKOUT"
+                        score += 4
+                        if tf5_trend == "BEARISH": score += 2
+                        elif tf5_trend == "BULLISH": score -= 2
+
+        # Strategy 5: Compression Breakout
+        # Breaking out of a tight range with strong momentum
+        if len(candles) >= 6 and signal == "NEUTRAL":
+            # Manually check if the previous candle was experiencing range compression
+            prev_candle = candles[-2]
+            curr_range = prev_candle['high'] - prev_candle['low']
+            ranges = [(c['high'] - c['low']) for c in candles[-7:-2]]
+            avg_range = sum(ranges) / len(ranges) if ranges else 1
+            
+            if curr_range < 0.5 * avg_range: # Previous was compressed
+                if is_uptrend and patterns['strong_candle'] == "STRONG_BULL" and patterns.get('has_volume_support'):
+                    signal = "BUY_CALL"
+                    setup = "COMPRESSION_BREAKOUT"
+                    score += 4
+                    if tf5_trend == "BULLISH": score += 2
+                    elif tf5_trend == "BEARISH": score -= 2
+                elif is_downtrend and patterns['strong_candle'] == "STRONG_BEAR" and patterns.get('has_volume_support'):
+                    signal = "BUY_PUT"
+                    setup = "COMPRESSION_BREAKOUT"
+                    score += 4
+                    if tf5_trend == "BEARISH": score += 2
+                    elif tf5_trend == "BULLISH": score -= 2
+
         # --- Scoring & Filtering ---
         if signal == "NEUTRAL":
+            self.logger.info(f"[ANALYSIS] {symbol}: NEUTRAL | {rejection_reason}")
             return {}
             
         # Confluence Bonuses
@@ -386,18 +438,20 @@ class TrendAnalyzer:
         if is_strong_candle(last_candle): score += 1
         
         if score < Config.MIN_SCORE:
-            return {"signal": "IGNORED", "reason": f"Low Score {score}"}
+            reason = f"Low Score {score}"
+            self.logger.info(f"[ANALYSIS] {symbol}: IGNORED | {reason}")
+            return {"signal": "IGNORED", "reason": reason}
             
-        # --- Targets ---
-        sl_points = atr * Config.SL_MULTIPLIER
-        tg_points = atr * Config.TARGET_MULTIPLIER
+        # --- Targets (Phase 2: Dynamic ATR-based) ---
+        sl_points = atr * 1.2 # Increased from 1.0 (Phase 2)
+        tg_points = atr * 1.8 # Increased from 1.5 (Phase 2)
         
         # Fallback if ATR is nan/zero
         if pd.isna(sl_points) or sl_points == 0:
             sl_points = current_price * 0.002 # 0.2%
             tg_points = current_price * 0.004
 
-        return {
+        res = {
             "signal": signal,
             "setup": setup,
             "confidence": score,
@@ -405,8 +459,12 @@ class TrendAnalyzer:
             "stop_loss": current_price - sl_points if "CALL" in signal else current_price + sl_points,
             "target": current_price + tg_points if "CALL" in signal else current_price - tg_points,
             "atr": atr,
-            "timestamp": timestamp
+            "timestamp": timestamp,
+            "adx": adx,
+            "vol_ratio": patterns['volume_ratio']
         }
+        self.logger.mandatory(f"[ANALYSIS] {symbol}: {signal} | Setup: {setup} | Score: {score} | Vol: {patterns['volume_ratio']:.2f}x")
+        return res
 
     def _is_time_valid(self, t: time) -> bool:
         if Config.TIME_MORNING_START <= t <= Config.TIME_MORNING_END: return True

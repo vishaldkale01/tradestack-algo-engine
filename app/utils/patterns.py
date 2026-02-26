@@ -161,6 +161,20 @@ def is_range_compression(current: Dict[str, Any], recent_candles: List[Dict[str,
 
     return curr_range < 0.5 * avg_range
 
+def get_volume_ratio(current: Dict[str, Any], recent_candles: List[Dict[str, Any]]) -> float:
+    """
+    Calculate the ratio of current volume to average volume of recent candles.
+    """
+    if len(recent_candles) < 5:
+        return 1.0 # Neutral
+    
+    vols = [float(c.get('volume', 0)) for c in recent_candles]
+    avg_vol = sum(vols) / len(vols)
+    if avg_vol == 0: return 1.0
+    
+    curr_vol = float(current.get('volume', 0))
+    return curr_vol / avg_vol
+
 def check_volume_breakout(current: Dict[str, Any], recent_candles: List[Dict[str, Any]], multiplier: float = 1.2) -> bool:
     """
     Fake Breakout Filter:
@@ -222,7 +236,8 @@ def identify_patterns(candles: List[Dict[str, Any]], key_levels: List[float] = N
         "is_bearish_engulfing": is_bear_eng,
         "is_inside_bar": is_inside_bar(current, previous),
         "is_range_compression": is_range_compression(current, history_5),
-        "has_volume_support": check_volume_breakout(current, history_20, multiplier=1.2)
+        "has_volume_support": check_volume_breakout(current, history_20, multiplier=1.2),
+        "volume_ratio": get_volume_ratio(current, history_20)
     }
     
     return result
