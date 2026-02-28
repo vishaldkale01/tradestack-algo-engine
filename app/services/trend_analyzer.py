@@ -275,34 +275,46 @@ class TrendAnalyzer:
         levels = [vwap, ema9, ema21]
         patterns = identify_patterns(candles, key_levels=levels)
         
-        # Strategy 1: Trend Pullback w/ Pattern
+        # Log Technical Context for Parser
+        active_patterns = [p for p, val in patterns.items() if val is True]
+        if patterns.get("strong_candle") and patterns["strong_candle"] != "NEUTRAL":
+            active_patterns.append(patterns["strong_candle"])
+        pattern_str = ", ".join(active_patterns) if active_patterns else "None"
+        
+        self.logger.debug(f"🐛 Technical Context: RSI={rsi:.1f}, ADX={adx:.1f}, ALMA={alma9:.1f}, ZScore={zscore:.2f}, VWAP={vwap:.1f}, EMA21={ema21:.1f}, Pattern={pattern_str}")
+
+        # Strategy 1: Trend Pullback / Continuation
         # Pre-req: ADX >= 20 (Trend exists)
         rejection_reason = "No Trend (ADX < 20)" if adx < 20 else "No Setup/Pattern"
         
         if adx >= 20: 
             if is_uptrend:
-                # Hammer or Bullish Engulfing
-                if patterns['is_bullish_engulfing'] or patterns['is_hammer']:
-                    # Validation: Must be near EMA 9/21 (Value Area)
+                # Hammer or Bullish Engulfing or Momentum
+                if patterns['is_bullish_engulfing'] or patterns['is_hammer'] or patterns['strong_candle'] == "STRONG_BULL":
+                    # Validation: Must be near EMA 9/21 (Value Area) OR Strong Momentum (High ADX)
+                    is_momentum = adx > 40 and patterns['strong_candle'] == "STRONG_BULL"
+                    
                     # Phase 2: Volume Confirmation (1.5x Multiplier)
-                    if patterns['volume_ratio'] < 1.5:
+                    if patterns['volume_ratio'] < 1.3 and not is_momentum: # Slightly relaxed volume for pullbacks
                         rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
-                    elif patterns.get('ham_at_level') or patterns['is_bullish_engulfing']:
+                    elif patterns.get('ham_at_level') or patterns['is_bullish_engulfing'] or is_momentum:
                         signal = "BUY_CALL"
-                        setup = "TREND_PULLBACK"
-                        score += 4 # increased from 3
+                        setup = "TREND_CONTINUATION" if is_momentum else "TREND_PULLBACK"
+                        score += 4 
                         
                         # TF5 Confirmation
                         if tf5_trend == "BULLISH": score += 2
                         elif tf5_trend == "BEARISH": score -= 2
 
             elif is_downtrend:
-                if patterns['is_bearish_engulfing'] or patterns['is_shooting_star']:
-                     if patterns['volume_ratio'] < 1.5:
+                if patterns['is_bearish_engulfing'] or patterns['is_shooting_star'] or patterns['strong_candle'] == "STRONG_BEAR":
+                     is_momentum = adx > 40 and patterns['strong_candle'] == "STRONG_BEAR"
+                     
+                     if patterns['volume_ratio'] < 1.3 and not is_momentum:
                         rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
-                     elif patterns.get('ss_at_level') or patterns['is_bearish_engulfing']:
+                     elif patterns.get('ss_at_level') or patterns['is_bearish_engulfing'] or is_momentum:
                         signal = "BUY_PUT"
-                        setup = "TREND_PULLBACK"
+                        setup = "TREND_CONTINUATION" if is_momentum else "TREND_PULLBACK"
                         score += 4
                         
                         # TF5 Confirmation
@@ -421,19 +433,22 @@ class TrendAnalyzer:
                   print(f"[BONUS] OI Surge detected ({state.last_oi_surge['pct']:.1%}) - boosting confidence")
             
         # New Filter: RSI Extremes
-        if rsi > 70 and signal == "BUY_CALL":
-            score -= 3 # Don't buy in overbought territory unless massive momentum
-        if rsi < 30 and signal == "BUY_PUT":
-            score -= 3 # Don't sell in oversold territory
-            
+        if adx < 40: # Only penalize extremes if trend is not exceptionally strong
+            if rsi > 70 and signal == "BUY_CALL":
+                score -= 3 # Don't buy in overbought territory unless massive momentum
+            if rsi < 30 and signal == "BUY_PUT":
+                score -= 3 # Don't sell in oversold territory
+                
         # --- SciPy Z-Score Filter (Extreme Move Check) ---
         if zscore > 2.0 and signal == "BUY_CALL":
-            score -= 5 # Massive over-extension, high risk of reversal
-            self.logger.mandatory(f"Z-Score {zscore:.2f} too high for BUY_CALL. Capping risk.")
+            penalty = 5 if adx < 40 else 2 # Reduce penalty for strong trends
+            score -= penalty
+            self.logger.mandatory(f"Z-Score {zscore:.2f} high for BUY_CALL. Penalty: {penalty}")
         
         if zscore < -2.0 and signal == "BUY_PUT":
-            score -= 5
-            self.logger.mandatory(f"Z-Score {zscore:.2f} too low for BUY_PUT. Capping risk.")
+            penalty = 5 if adx < 40 else 2
+            score -= penalty
+            self.logger.mandatory(f"Z-Score {zscore:.2f} low for BUY_PUT. Penalty: {penalty}")
             
         if is_strong_candle(last_candle): score += 1
         

@@ -15,13 +15,15 @@ def parse_logs_enhanced(log_file_path, output_csv_path):
     
     # Regex patterns (supports emojis and localized formatting)
     # [2026-02-24 09:26:06.081] [Trader   ] [INFO     ] ℹ️ 🔍 Analyzing NSE_INDEX|Nifty Bank for signals (T=09:25:00)...
-    analyze_pattern = re.compile(r"\[(.*?)\] \[Trader.*?\] \[INFO.*?\] .*? Analyzing (.*?) for signals \(T=(.*?)\)")
+    # Updated to handle [DEBUG] and garbage characters from custom logger
+    analyze_pattern = re.compile(r"\[(.*?)\] \[Trader.*?\] \[(?:INFO|DEBUG).*?\] .*? Analyzing (.*?) for signals \(T=(.*?)\)")
     
     # [2026-02-24 09:26:06.085] [Analyzer ] [DEBUG    ] 🐛 Processing 1-min candle for NSE_INDEX|Nifty Bank (C=61191.55)
     processing_pattern = re.compile(r"\[Analyzer.*?\] \[DEBUG.*?\] .*? Processing 1-min candle for .*? \(C=(.*?)\)")
     
-    # [2026-02-24 09:26:06.199] [Analyzer ] [DEBUG    ] 🐛 Technical Context: RSI=33.0, ADX=22.9, ALMA=61278.1, ZScore=-3.95
-    context_pattern = re.compile(r"Technical Context: RSI=(.*?), ADX=(.*?), ALMA=(.*?), ZScore=(.*)")
+    # [2026-02-24 09:26:06.199] [Analyzer ] [DEBUG    ] 🐛 Technical Context: RSI=33.0, ADX=22.9, ALMA=61278.1, ZScore=-3.95, VWAP=61280.0, EMA21=61275.5, Pattern=STRONG_BEAR
+    # Flexible pattern to handle both version 1 (no VWAP/EMA21) and version 2 (with VWAP/EMA21)
+    context_pattern = re.compile(r"Technical Context: RSI=(.*?), ADX=(.*?), ALMA=(.*?), ZScore=(.*?),(?: VWAP=(.*?), EMA21=(.*?),)? Pattern=(.*)")
     
     # [2026-02-24 09:26:06.200] [Analyzer ] [MANDATORY] 🟢 Z-Score -3.95 too low for BUY_PUT. Capping risk.
     capping_pattern = re.compile(r"🟢 Z-Score (.*?) too (.*?) for (.*?). Capping risk.")
@@ -64,6 +66,9 @@ def parse_logs_enhanced(log_file_path, output_csv_path):
                             "ADX": "N/A",
                             "ALMA": "N/A",
                             "ZScore": "N/A",
+                            "VWAP": "N/A",
+                            "EMA21": "N/A",
+                            "Pattern": "None",
                             "Potential Signal": "NONE",
                             "Status": "ANALYZED",
                             "Reason": "N/A"
@@ -92,6 +97,13 @@ def parse_logs_enhanced(log_file_path, output_csv_path):
                             records[key]["ADX"] = context_match.group(2)
                             records[key]["ALMA"] = context_match.group(3)
                             records[key]["ZScore"] = context_match.group(4)
+                            # Handle optional groups (VWAP/EMA21)
+                            if context_match.group(5):
+                                records[key]["VWAP"] = context_match.group(5)
+                                records[key]["EMA21"] = context_match.group(6)
+                                records[key]["Pattern"] = context_match.group(7)
+                            else:
+                                records[key]["Pattern"] = context_match.group(7)
                             break
                     continue
 
@@ -130,11 +142,11 @@ def parse_logs_enhanced(log_file_path, output_csv_path):
     df["Reason"] = ""
 
     # Reorder columns for readability
-    cols = ["Log Time", "Candle Time", "Symbol", "Open", "Close", "RSI", "ADX", "ALMA", "ZScore", "Potential Signal", "Score", "Status", "Reason"]
+    cols = ["Log Time", "Candle Time", "Symbol", "Open", "Close", "RSI", "ADX", "ALMA", "VWAP", "EMA21", "ZScore", "Pattern", "Potential Signal", "Score", "Status", "Reason"]
     df = df[cols]
     
     # Convert numeric columns
-    numeric_cols = ["RSI", "ADX", "ALMA", "ZScore", "Open", "Close"]
+    numeric_cols = ["RSI", "ADX", "ALMA", "ZScore", "VWAP", "EMA21", "Open", "Close"]
     for col in numeric_cols:
         df[col] = pd.to_numeric(df[col], errors='coerce')
 
