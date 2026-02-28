@@ -12,3 +12,5 @@ pandas_ta
 fastapi
 uvicorn
 scipy
+google-generativeai
+websocket-client
