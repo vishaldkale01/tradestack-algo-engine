@@ -1,56 +1,155 @@
 import asyncio
 import os
-import signal
+import json
+import redis.asyncio as redis
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from dotenv import load_dotenv
+
 from app.database import connect_to_mongo, close_mongo_connection
 from app.services.redis_manager import redis_manager
 from app.services.trading_manager import trading_manager
-from dotenv import load_dotenv
 
 # Load environment variables
 load_dotenv()
 
-async def main():
-    print("🚀 Starting Algo Execution Service...")
+# Initialize FastAPI
+app = FastAPI(title="Algo Execution Service", description="Unified Trading & Control Service")
+
+# Redis Config (shared with redis_manager)
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
+
+# --- Models ---
+class StartTradingRequest(BaseModel):
+    user_id: str
+    access_token: str
+    capital: float = 100000
+    trade_mode: str = "VIRTUAL"
+    DEBUG_MODE: bool = False
+    USE_AI_VALIDATION: bool = False
+
+# --- HTTP Endpoints ---
+
+@app.post("/start-trading")
+async def start_trading(data: StartTradingRequest):
+    """
+    Sends START_TRADING command via Redis (Unified Endpoint)
+    """
+    try:
+        r = redis.from_url(REDIS_URL, decode_responses=True)
+        command = {
+            "action": "START_TRADING",
+            "user_id": data.user_id,
+            "data": {
+                "access_token": data.access_token,
+                "strategy_config": {
+                    "trade_mode": data.trade_mode,
+                    "capital": data.capital,
+                    "PAPER_TRADING": data.trade_mode in ["PAPER", "VIRTUAL"],
+                    "DEBUG_MODE": data.DEBUG_MODE,
+                    "AI_VALIDATION": data.USE_AI_VALIDATION
+                }
+            }
+        }
+        await r.publish("trading:commands", json.dumps(command))
+        await r.close()
+        return {"status": "success", "message": f"Start command sent for {data.user_id}"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/stop-trading")
+async def stop_trading(user_id: str):
+    """
+    Sends STOP_TRADING command via Redis (Unified Endpoint)
+    """
+    try:
+        r = redis.from_url(REDIS_URL, decode_responses=True)
+        command = {
+            "action": "STOP_TRADING",
+            "user_id": user_id,
+            "data": {}
+        }
+        await r.publish("trading:commands", json.dumps(command))
+        await r.close()
+        return {"status": "success", "message": f"Stop command sent for {user_id}"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- Lifecycle Management ---
+
+@app.on_event("startup")
+async def startup_event():
+    print("🚀 Starting Algo Execution Service Components...")
     
     # 1. Connect to MongoDB
-    try:
-        await connect_to_mongo()
-    except Exception as e:
-        print(f"❌ Failed to connect to DB: {e}")
-        return
+    await connect_to_mongo()
 
     # 2. Connect to Redis
-    try:
-        await redis_manager.connect()
-    except Exception as e:
-        print(f"❌ Failed to connect to Redis: {e}")
-        return
+    await redis_manager.connect()
 
-    # 3. Subscribe to Commands
-    print("🎧 Waiting for commands on 'trading:commands'...")
-    try:
-        await redis_manager.subscribe("trading:commands", trading_manager.handle_command)
+    # 3. Start Background Command Listener
+    print("🎧 Starting background 'trading:commands' listener...")
+    asyncio.create_task(redis_manager.subscribe("trading:commands", trading_manager.handle_command))
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    print("\n🛑 Shutting down gracefully...")
+    
+    # Stop all active users
+    user_ids = list(trading_manager.active_traders.keys())
+    for user_id in user_ids:
+        await trading_manager.stop_user_trading(user_id)
         
-    except asyncio.CancelledError:
-        print("\n🛑 Caught cancellation, initiating shutdown...")
-    except Exception as e:
-        print(f"❌ Error in main loop: {e}")
-    finally:
-        print("\n🛑 Shutting down gracefully...")
-        print("Stopping all active trading sessions...")
-        # Gracefully stop all active users within the SAME event loop
-        user_ids = list(trading_manager.active_traders.keys())
-        for user_id in user_ids:
-            await trading_manager.stop_user_trading(user_id)
-            
-        await redis_manager.disconnect()
-        await close_mongo_connection()
-        print("👋 Goodbye!")
+    await redis_manager.disconnect()
+    await close_mongo_connection()
+    print("👋 Goodbye!")
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        # Expected exit path on Windows Ctrl+C / Terminal close
-        pass
+    import uvicorn
+    # Local execution (Render uses 'uvicorn app.main:app')
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+# --- OLD NON-HTTP ENTRY POINT (KEEP FOR REFERENCE) ---
+# async def main():
+#     print("🚀 Starting Algo Execution Service...")
+#     
+#     # 1. Connect to MongoDB
+#     try:
+#         await connect_to_mongo()
+#     except Exception as e:
+#         print(f"❌ Failed to connect to DB: {e}")
+#         return
+#
+#     # 2. Connect to Redis
+#     try:
+#         await redis_manager.connect()
+#     except Exception as e:
+#         print(f"❌ Failed to connect to Redis: {e}")
+#         return
+#
+#     # 3. Subscribe to Commands
+#     print("🎧 Waiting for commands on 'trading:commands'...")
+#     try:
+#         await redis_manager.subscribe("trading:commands", trading_manager.handle_command)
+#         
+#     except asyncio.CancelledError:
+#         print("\n🛑 Caught cancellation, initiating shutdown...")
+#     except Exception as e:
+#         print(f"❌ Error in main loop: {e}")
+#     finally:
+#         print("\n🛑 Shutting down gracefully...")
+#         print("Stopping all active trading sessions...")
+#         user_ids = list(trading_manager.active_traders.keys())
+#         for user_id in user_ids:
+#             await trading_manager.stop_user_trading(user_id)
+#             
+#         await redis_manager.disconnect()
+#         await close_mongo_connection()
+#         print("👋 Goodbye!")
+#
+# if __name__ == "__main__":
+#     try:
+#         asyncio.run(main())
+#     except KeyboardInterrupt:
+#         pass
 

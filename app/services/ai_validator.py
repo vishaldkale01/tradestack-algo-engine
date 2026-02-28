@@ -1,7 +1,7 @@
 import os
 import json
 import asyncio
-import google.generativeai as genai
+from google import genai
 from datetime import datetime
 from typing import Tuple, Dict, Any
 
@@ -12,17 +12,17 @@ class AIValidator:
     def __init__(self, api_key: str = None):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
         if self.api_key:
-            genai.configure(api_key=self.api_key)
-            self.model = genai.GenerativeModel('gemini-1.5-flash')
+            self.client = genai.Client(api_key=self.api_key)
+            self.model_name = 'gemini-1.5-flash'
         else:
-            self.model = None
+            self.client = None
 
     async def validate_signal(self, context: Dict[str, Any]) -> Tuple[bool, str]:
         """
         Validates a signal using LLM.
         Returns (is_approved, reason).
         """
-        if not self.model:
+        if not self.client:
             return True, "No API Key configured. Defaulting to GO."
 
         # Prepare Prompt with Chain-of-Thought
@@ -62,14 +62,14 @@ class AIValidator:
         """
 
         try:
-            # Run in thread/executor if the library isn't fully async
-            # or use async generate_content if available
+            # Using asyncio.to_thread for the synchronous SDK call
             response = await asyncio.to_thread(
-                self.model.generate_content, 
-                prompt,
-                generation_config=genai.types.GenerationConfig(
-                    response_mime_type="application/json"
-                )
+                self.client.models.generate_content,
+                model=self.model_name,
+                contents=prompt,
+                config={
+                    'response_mime_type': 'application/json'
+                }
             )
             
             res_json = json.loads(response.text)
