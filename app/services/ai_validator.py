@@ -62,9 +62,8 @@ class AIValidator:
         """
 
         try:
-            # Using asyncio.to_thread for the synchronous SDK call
-            response = await asyncio.to_thread(
-                self.client.models.generate_content,
+            # Using the native async client from google-genai
+            response = await self.client.aio.models.generate_content(
                 model=self.model_name,
                 contents=prompt,
                 config={

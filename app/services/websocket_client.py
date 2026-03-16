@@ -237,12 +237,24 @@ class UpstoxWebSocket:
         Subscribe to additional instruments.
         mode: "ltpc" (LTP+Close) or "full" (Depth, OHLC, Vol)
         """
-        if self.streamer and instruments:
+        if not self.streamer:
+            self.logger.error("[WS] Cannot subscribe: Streamer not initialized.")
+            return
+
+        if not self.is_connected:
+            self.logger.warn(f"[WS] Cannot subscribe yet: Connection is not active for {self.user_id}")
+            return
+
+        if instruments:
             try:
                 self.streamer.subscribe(instruments, mode)
-                self.logger.info(f"[WS] Subscribed to {len(instruments)} instruments: {instruments}")
+                self.logger.info(f"[WS] Subscribed to {len(instruments)} instruments: {instruments[:3]}...")
             except Exception as e:
-                self.logger.exception("WebSocket Subscribe Error")
+                # Log without exception trace for "Not Open" as it's common during startup
+                if "not open" in str(e).lower():
+                    self.logger.warn(f"[WS] Subscription failed: WebSocket is not open for {self.user_id}")
+                else:
+                    self.logger.exception("WebSocket Subscribe Error")
 
     def unsubscribe(self, instruments: list):
         """Unsubscribe from instruments"""

@@ -9,7 +9,7 @@ from app.services.risk_engine import RiskEngine
 from datetime import datetime, date
 
 from app.services.trade_lifecycle_manager import ActiveTradeContext 
-from app.models.trade import VirtualTrade, TradeType, TradeStatus
+from app.models.trade import VirtualTrade, TradeType, TradeStatus, TradeEntry, RiskParams
 
 from app.services.order_execution_service import OrderExecutionService
 from app.services.audit_logger import AuditLogger
@@ -36,14 +36,29 @@ class UserTrader:
         self.bg_tasks = []
         
         # Managers
-        self.risk_engine = RiskEngine(user_id, max_trades=5, max_loss_amt=2500)
+        max_trades = config.get("risk_max_trades", 5)
+        max_loss = config.get("risk_max_loss", 2500.0)
+        check_max_trades = config.get("check_max_trades", True)
+        
+        self.risk_engine = RiskEngine(user_id, max_trades=max_trades, max_loss_amt=max_loss, check_max_trades=check_max_trades)
         self.analyzer = TrendAnalyzer(user_id)
         self.ai_validator = AIValidator()
         self.active_trade: Optional[ActiveTradeContext] = None
+        self.strike_metadata: Dict[str, dict] = {} # Full metadata for selection
         self.strike_map: Dict[str, str] = {} # "45000_CE" -> "NSE_FO|BANKNIFTY..."
+        self._signal_lock = asyncio.Lock() # Lock to prevent duplicate orders from rapid ticks
         # Target Index (Default to Bank Nifty if not in config)
         self.target_symbol = self.config.get("target_symbol", "NSE_INDEX|Nifty Bank")
+        self.last_spot_price = 0.0 # Used for Distance-Based Polling
         
+        # Dynamic Lot Size
+        if "Bank" in self.target_symbol:
+            self.lot_size = 30
+        elif "Nifty 50" in self.target_symbol:
+            self.lot_size = 75
+        else:
+            self.lot_size = 1
+            
         # Logging Setup
         self.logger = CustomLogger("Trader", debug_enabled=self.config.get("DEBUG_MODE", False))
         self.analyzer.logger.set_debug(self.config.get("DEBUG_MODE", False))
@@ -118,8 +133,18 @@ class UserTrader:
                                   }
                                   if c.get('interval') == 'I1': break # Prefer 1min
                 
+                # Dynamic Polling Trigger
+                if is_index and ltp > 0:
+                    if self.last_spot_price == 0.0:
+                        self.last_spot_price = ltp
+                    elif abs(ltp - self.last_spot_price) > 150:
+                        self.logger.info(f"Price moved significantly (LTP: {ltp}, Prev: {self.last_spot_price}). Triggering Option Chain Refresh.")
+                        self.last_spot_price = ltp
+                        # Trigger chain update eagerly without waiting for the 5-min loop
+                        asyncio.create_task(self._refresh_option_chain_eagerly())
+                
                 # 1. Manage Active Trade (If any)
-                if self.active_trade and candle:
+                if self.active_trade and candle and instrument_key == self.target_symbol:
                      # Use candle high/low for accurate trailing
                      actions = self.active_trade.update(
                          current_price=ltp, 
@@ -133,6 +158,26 @@ class UserTrader:
                         if "update_sl" in actions:
                             # Update SL Order logic (simulated or real modifiers)
                             pass
+                            
+                        if "partial_exit" in actions:
+                            # Execute Partial Exit Order
+                            partial_qty = int(self.active_trade.trade.quantity * actions["partial_exit"])
+                            if partial_qty > 0:
+                                self.logger.mandatory(f"Triggering PARTIAL EXIT for {partial_qty} lots.")
+                                exit_resp = await self.execution_service.place_order(
+                                    instrument_key=self.active_trade.trade.symbol, 
+                                    transaction_type="SELL", 
+                                    quantity=partial_qty,
+                                    order_type="MARKET",
+                                    tag="PARTIAL_EXIT"
+                                )
+                                
+                                # Reduce active quantity
+                                self.active_trade.trade.quantity -= partial_qty
+                                
+                                # Optional: Calculate partial PnL and save a trade record for the partial exit, 
+                                # but for now we just reduce the quantity of the active trade so the final exit is smaller.
+                                self.logger.info(f"Partial Exit placed. Remaining quantity: {self.active_trade.trade.quantity}")
                             
                         if actions.get("action") == "EXIT_ALL":
                             reason = actions.get("reason")
@@ -149,16 +194,16 @@ class UserTrader:
                             
                             # Calculate PnL
                             entry = self.active_trade.entry_price
-                            pnl = (price - entry) if self.active_trade.trade.tradeType == TradeType.CALL else (entry - price)
+                            pnl = (price - entry) if self.active_trade.trade.trade_type == TradeType.CALL else (entry - price)
                             pnl_amt = pnl * self.active_trade.trade.quantity
                             
                             await self.risk_engine.record_trade(pnl_amt)
                             
                             # Update Persistence
                             self.active_trade.trade.status = TradeStatus.CLOSED
-                            self.active_trade.trade.exitTime = datetime.now()
-                            self.active_trade.trade.exitPrice = price
-                            self.active_trade.trade.pnl = pnl_amt
+                            self.active_trade.trade.exit.time = datetime.now()
+                            self.active_trade.trade.exit.price = price
+                            self.active_trade.trade.pnl.absolute = pnl_amt
                             
                             db = await get_database()
                             await db.trades.update_one(
@@ -178,7 +223,8 @@ class UserTrader:
                     if candle:
                         self.logger.debug(f"🔍 Analyzing {instrument_key} for signals (T={candle['timestamp'].strftime('%H:%M:%S')})...")
                         start_time = datetime.now()
-                        signal = self.analyzer.process_tick(instrument_key, candle, is_index=True)
+                        # Offload heavy pandas/TA calculations to a separate thread to unblock the asyncio event loop
+                        signal = await asyncio.to_thread(self.analyzer.process_tick, instrument_key, candle, True)
                         latency_ms = (datetime.now() - start_time).total_seconds() * 1000
                         
                         if signal:
@@ -203,7 +249,8 @@ class UserTrader:
 
     async def handle_signal(self, signal: dict):
         """Callback when trend_analyzer finds a setup"""
-        if self.active_trade: return
+        async with self._signal_lock:
+            if self.active_trade: return
         
         # Risk Check
         can_trade, reason = await self.risk_engine.can_trade()
@@ -247,7 +294,6 @@ class UserTrader:
             
             is_ok, ai_reason = await self.ai_validator.validate_signal(ai_context)
             if not is_ok:
-                self.logger.mandatory(f"[AI_VETO] Signal Rejected by AI: {ai_reason}")
                 await self.audit_log.log("AI_SIGNAL_VETO", level="WARN", details={
                     "signal": signal,
                     "reason": ai_reason
@@ -256,29 +302,90 @@ class UserTrader:
             else:
                 self.logger.info(f"[AI_PASS] AI Approved signal: {ai_reason}")
         
-        # 1. Identify Option Strike (ATM)
-        target_strike = round(signal['entry_price'] / 100) * 100
+        # 1. Identify Option Strike (Delta-based selection)
+        confidence = signal.get('confidence', 5)
         option_type = "CE" if "CALL" in signal['signal'] else "PE"
         
-        strike_key = f"{target_strike}_{option_type}"
-        instrument_key_to_trade = self.strike_map.get(strike_key)
+        # Target Delta: 
+        # Strong signal -> 0.6 to 0.7 (Slightly ITM for stability)
+        # Normal signal -> 0.5 (ATM)
+        target_delta = 0.65 if confidence >= 7 else 0.5
         
+        strike_key = None
+        strike_label = "ATM"
+        
+        if self.strike_metadata:
+            # Finding the strike closest to target_delta
+            best_diff = 1.0
+            for label, details in self.strike_metadata.items():
+                if details['type'] == option_type:
+                    delta_raw = details.get('delta')
+                    if delta_raw is None or delta_raw == 0:
+                        continue # Missing or 0 delta, skip smart matching and use fallback
+
+                    delta = abs(delta_raw)
+                    diff = abs(delta - target_delta)
+                    if diff < best_diff:
+                        best_diff = diff
+                        strike_key = details['instrument_key']
+                        strike_label = label
+            
+            if strike_key:
+                self.logger.info(f"Delta Selection: Selected {strike_label} for target delta {target_delta} (Actual: {abs(self.strike_metadata[strike_label].get('delta', 0)):.2f})")
+
+        # Fallback to rounding if smart selection fails
+        if not strike_key:
+            base_strike = round(signal['entry_price'] / 100) * 100
+            # Determine offset based on confidence
+            offset = 0 if confidence >= 7 else 1
+            if option_type == "CE":
+                target_strike = base_strike + (offset * 100)
+            else:
+                target_strike = base_strike - (offset * 100)
+            
+            strike_label = f"{target_strike}_{option_type}"
+            strike_key = self.strike_map.get(strike_label)
+            self.logger.info(f"Fallback Selection: Selected {strike_label} via rounding.")
+
+        instrument_key_to_trade = self.strike_map.get(strike_label) # Use the final strike_label to get the instrument_key
+
+        # Fallback: if chosen strike not in map, try ATM directly
+        if not instrument_key_to_trade and offset != 0: # offset might not be defined if delta selection was successful
+            self.logger.mandatory(f"[STRIKE] OTM strike {strike_key} not in map, falling back to ATM")
+            base_strike = round(signal['entry_price'] / 100) * 100 # Redefine base_strike for fallback
+            target_strike = base_strike
+            strike_key = f"{target_strike}_{option_type}"
+            strike_label = "ATM(fallback)"
+            instrument_key_to_trade = self.strike_map.get(strike_key)
+
         if not instrument_key_to_trade:
-             self.logger.error(f"Strike {strike_key} NOT FOUND in strike map. Aborting Trade.")
-             return
-        
+            self.logger.error(f"Strike {strike_key} NOT FOUND in strike map. Aborting Trade.")
+            return
+
         # 2. Place Broker Order
-        qty = 15 # Freeze qty
+        lots = self.config.get("lots", 1)
+        qty = int(lots * self.lot_size)
         txn_type = "BUY"
+
+        self.logger.mandatory(f"SIGNAL: {signal['signal']} @ {signal['entry_price']:.2f} | Strike: {strike_key} ({strike_label}) | Score: {confidence}")
         
-        self.logger.mandatory(f"SIGNAL: {signal['signal']} @ {signal['entry_price']} | Trading: {instrument_key_to_trade}")
-        
-        # Execute
+        # Execute (Slippage Protection: Use Limit Order with 2% buffer instead of strict MARKET)
+        # Entry price is from the Index signal. Our actual option LTP might be different. 
+        # We need the option's LTP to calculate the limit properly.
+        option_ltp = self.strike_metadata.get(strike_label, {}).get('ltp', 0)
+        limit_price = 0.0
+        if option_ltp > 0:
+            limit_price = round(option_ltp * 1.02, 1) # 2% max slippage
+            order_type = "LIMIT"
+        else:
+            order_type = "MARKET" # Fallback if no option LTP available
+
         order_resp = await self.execution_service.place_order(
             instrument_key=instrument_key_to_trade, 
             transaction_type=txn_type,
             quantity=qty,
-            order_type="MARKET",
+            order_type=order_type,
+            price=limit_price,
             tag="ENTRY"
         )
         print(f"order responce {order_resp}")
@@ -291,14 +398,24 @@ class UserTrader:
         order_id = order_resp.get("data", {}).get("order_id")
         
         # 3. Create Virtual Trade Wrapper
+        trade_type = TradeType.CALL if "CALL" in signal['signal'] else TradeType.PUT
         v_trade = VirtualTrade(
+            user_id=self.user_id,
             symbol=instrument_key_to_trade,
-            tradeType=getattr(TradeType, "CALL" if "CALL" in signal['signal'] else "PUT"),
-            entryPrice=signal['entry_price'], # Index Price (Approx) - Real fill price unknown yet
-            stopLoss=signal['stop_loss'],
-            targetPrice=signal['target'],
+            trade_type=trade_type,
             quantity=qty,
-            status=TradeStatus.SUBMITTED
+            mode="PAPER" if self.config.get("PAPER_TRADING", True) else "LIVE",
+            status=TradeStatus.SUBMITTED,
+            entry=TradeEntry(
+                price=signal['entry_price'],
+                order_id=order_id,
+                time=signal.get('timestamp')
+            ),
+            risk_params=RiskParams(
+                initial_sl=signal['stop_loss'],
+                trailing_sl=signal['stop_loss'],
+                target=signal['target']
+            )
         )
         
         # 4. Create Context
@@ -315,6 +432,34 @@ class UserTrader:
         await db.trades.insert_one(v_trade.model_dump())
         
         print(f"[OK] Trade Initialized (Order {order_id})")
+
+    async def _refresh_option_chain_eagerly(self):
+        """Helper to force an early refresh of the option chain due to sudden price movement."""
+        self.logger.info("Eager Option Chain Refresh Triggered.")
+        try:
+            # Reusing the existing loop logic but running it once
+            symbol_index = self.target_symbol
+            step = 100 if "Bank" in symbol_index else 50
+            symbol_index_norm = self.market_data_service.normalize_instrument_key(symbol_index)
+            
+            market_status = await self.market_data_service.get_market_status(symbol_index_norm)
+            if market_status > 0:
+                 expiry = await self.market_data_service.get_next_expiry(symbol_index_norm)
+                 chain_data = await self.market_data_service.fetch_option_chain(symbol_index_norm, expiry)
+                 sub_keys, metadata = self.market_data_service.extract_target_strikes(chain_data, market_status, step=step)
+                 
+                 self.strike_metadata = metadata.get('strikes', {})
+                 for skey, sval in self.strike_metadata.items():
+                     self.strike_map[skey] = sval['instrument_key']
+                 
+                 # Subscribe
+                 all_keys = [symbol_index] + sub_keys
+                 if self.ws_client and self.ws_client.is_connected:
+                     self.ws_client.subscribe(all_keys, mode="full")
+                     
+                 self.logger.info(f"Eager Refresh Complete. Subscribed to {len(sub_keys)} strikes.")
+        except Exception as e:
+            self.logger.exception("Error in eager option chain refresh")
 
     async def update_option_chain_loop(self):
         """Periodic task to fetch Option Chain and update subscriptions"""
@@ -333,9 +478,15 @@ class UserTrader:
                 # 1. Get Spot Price to identify ATM
                 market_status = await self.market_data_service.get_market_status(symbol_index_norm)
                 if not market_status or market_status == 0:
-                    print(f"[WARN] Market Status for {symbol_index_norm} is 0. Retrying in 30s...")
-                    await asyncio.sleep(30)
-                    continue
+                    # Fallback: Get from last processed candle if LTP API is failing/slow
+                    state = self.analyzer._get_state(symbol_index)
+                    if state and state.candles:
+                        market_status = state.candles[-1]['close']
+                        print(f"[INFO] LTP API returned 0. Using fallback from last candle: {market_status}")
+                    else:
+                        print(f"[WARN] Market Status for {symbol_index_norm} is 0 and no fallback available. Retrying in 30s...")
+                        await asyncio.sleep(30)
+                        continue
                 
                 # 2. Fetch Option Chain (Current Expiry)
                 expiry = await self.market_data_service.get_next_expiry(symbol_index_norm)
@@ -354,7 +505,8 @@ class UserTrader:
                     print(f"[DEBUG] Chain found but no strikes near {market_status}. Available: {', '.join(avail)}...")
                 
                 # Update local strike map
-                for skey, sval in metadata.get('strikes', {}).items():
+                self.strike_metadata = metadata.get('strikes', {})
+                for skey, sval in self.strike_metadata.items():
                     self.strike_map[skey] = sval['instrument_key']
                 
                 pcr = metadata.get('pcr', 0)
@@ -379,7 +531,10 @@ class UserTrader:
                 # Subscribe to Index + Options
                 all_keys = [symbol_index] + sub_keys
                 if self.ws_client:
-                    self.ws_client.subscribe(all_keys, mode="full")
+                    if self.ws_client.is_connected:
+                        self.ws_client.subscribe(all_keys, mode="full")
+                    else:
+                        print(f"[WARN] WebSocket for {self.user_id} not connected. Skipping subscription update.")
                 
                 # 6. Save Market Snapshot
                 state = self.analyzer._get_state(symbol_index)
@@ -427,8 +582,35 @@ class UserTrader:
             self.config,
             on_data_callback=self.on_market_data
         )
+        
+        # 0.5 CRASH RECOVERY: Resume Open Trades
+        try:
+            db = await get_database()
+            open_trade_data = await db.trades.find_one({"user_id": self.user_id, "status": TradeStatus.OPEN})
+            if open_trade_data:
+                self.logger.mandatory(f"CRASH RECOVERY: Found OPEN trade for {self.user_id}. Restoring context...")
+                
+                # Reconstruct Trade object from DB dictionary
+                # Using model_validate allows us to pass a raw dict and get a validated BaseModel back
+                recovered_trade = VirtualTrade.model_validate(open_trade_data)
+                
+                # Reconstruct context
+                self.active_trade = ActiveTradeContext(
+                    recovered_trade,
+                    atr=recovered_trade.risk_params.initial_sl if recovered_trade.risk_params.initial_sl else 100, # Fallback ATR if not stored
+                    sl=recovered_trade.risk_params.trailing_sl,
+                    target=recovered_trade.risk_params.target,
+                    entry_order_id=recovered_trade.entry.order_id
+                )
+                
+                # Make sure the instrument key is populated in the strike map if missing
+                self.strike_map[recovered_trade.symbol] = recovered_trade.symbol
+                
+                self.logger.info(f"Successfully recovered active trade {recovered_trade.id} for {recovered_trade.symbol}. Resuming Trailing SL at {self.active_trade.current_sl}")
+        except Exception as e:
+            self.logger.exception(f"CRASH RECOVERY Failed: {e}")
 
-        # 0. Warmup with Historical Data (Index Only)
+        # 1. Warmup with Historical Data (Index Only)
         try:
              symbol_index = self.target_symbol 
              print(f"[WAIT] Warming up indicators for {symbol_index}...")

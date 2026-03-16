@@ -21,7 +21,7 @@ class ActiveTradeContext:
         self.trailing_active = False
         
         # For trailing logic
-        self.entry_price = trade.entryPrice
+        self.entry_price = trade.entry.price or 0.0
         
     def update(self, current_price: float, high: float, low: float) -> Dict:
         """
@@ -30,7 +30,7 @@ class ActiveTradeContext:
         """
         
         # 0. Check Hit SL
-        if self.trade.tradeType == TradeType.CALL:
+        if self.trade.trade_type == TradeType.CALL:
             if current_price <= self.current_sl:
                 return {"action": "EXIT_ALL", "reason": "STOP_LOSS", "price": self.current_sl}
         else:
@@ -38,7 +38,7 @@ class ActiveTradeContext:
                  return {"action": "EXIT_ALL", "reason": "STOP_LOSS", "price": self.current_sl}
                  
         # Calculate MFE (Points in favor)
-        if self.trade.tradeType == TradeType.CALL:
+        if self.trade.trade_type == TradeType.CALL:
             mfe = current_price - self.entry_price
         else:
             mfe = self.entry_price - current_price
@@ -73,7 +73,7 @@ class ActiveTradeContext:
             # Vol-Trail (ATR Based) - More robust than just Candle H/L
             atr_buffer = 1.5 * self.atr
             
-            if self.trade.tradeType == TradeType.CALL:
+            if self.trade.trade_type == TradeType.CALL:
                 # Trail using price minus ATR buffer
                 vol_trail_sl = current_price - atr_buffer
                 # Also consider candle low for aggressive trail

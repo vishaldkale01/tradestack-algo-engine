@@ -12,10 +12,11 @@ class RiskEngine:
     - Kill Switch Status
     """
     
-    def __init__(self, user_id: str, max_trades: int = 5, max_loss_amt: float = 2500.0):
+    def __init__(self, user_id: str, max_trades: int = 5, max_loss_amt: float = 2500.0, check_max_trades: bool = True):
         self.user_id = user_id
         self.max_trades = max_trades
         self.max_loss_amt = max_loss_amt
+        self.check_max_trades = False
         
         # Redis Keys
         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -49,7 +50,7 @@ class RiskEngine:
         if stats["locked"]:
             return False, "[ALERT] KILL SWITCH ACTIVE (Locked)"
             
-        if stats["trades"] >= self.max_trades:
+        if self.check_max_trades and stats["trades"] >= self.max_trades:
             return False, f"Max Trades Reached ({stats['trades']}/{self.max_trades})"
             
         if stats["pnl"] <= -self.max_loss_amt:
@@ -65,10 +66,12 @@ class RiskEngine:
         
         # Increment trade count
         await redis_manager.redis.incr(self.KEY_TRADES)
+        await redis_manager.redis.expire(self.KEY_TRADES, 86400) # 24 hours
         
         # Update PnL (Redis has no incrbyfloat, so we read-mod-write or use lua, 
         # but for simple atomic need: incrbyfloat is supported in newer redis-py/server)
         await redis_manager.redis.incrbyfloat(self.KEY_PNL, pnl)
+        await redis_manager.redis.expire(self.KEY_PNL, 86400) # 24 hours
         
         # Check Stop Loss immediately
         new_pnl = float(await redis_manager.redis.get(self.KEY_PNL))
@@ -79,6 +82,7 @@ class RiskEngine:
         """Force enable Kill Switch"""
         await self._ensure_connection()
         await redis_manager.redis.set(self.KEY_LOCKED, "1")
+        await redis_manager.redis.expire(self.KEY_LOCKED, 86400) # 24 hours
         print(f"[ALERT] TRADING LOCKED for {self.user_id}: {reason}")
 
     async def reset(self):

@@ -213,8 +213,12 @@ class MarketDataService:
                 if spread > 0.015: return False
                 
             # 2. POP Filter (> 40%)
-            if opt['option_greeks'].get('pop', 0) < 40:
-                return False
+            pop = opt['option_greeks'].get('pop', 0)
+            if pop > 0:
+                if pop <= 1.0:
+                    pop *= 100
+                if pop < 40:
+                    return False
                 
             return True
 
@@ -241,17 +245,19 @@ class MarketDataService:
             
             for strike, opt in calls.items():
                 if is_quality_strike(opt):
-                    delta = opt['option_greeks'].get('delta', 0)
-                    if abs(delta - 0.5) < min_ce_delta_diff:
-                        min_ce_delta_diff = abs(delta - 0.5)
-                        target_ce_strike = strike
+                    delta = opt['option_greeks'].get('delta')
+                    if delta is not None and delta != 0:
+                        if abs(delta - 0.5) < min_ce_delta_diff:
+                            min_ce_delta_diff = abs(delta - 0.5)
+                            target_ce_strike = strike
             
             for strike, opt in puts.items():
                 if is_quality_strike(opt):
-                    delta = opt['option_greeks'].get('delta', 0)
-                    if abs(abs(delta) - 0.5) < min_pe_delta_diff:
-                        min_pe_delta_diff = abs(abs(delta) - 0.5)
-                        target_pe_strike = strike
+                    delta = opt['option_greeks'].get('delta')
+                    if delta is not None and delta != 0:
+                        if abs(abs(delta) - 0.5) < min_pe_delta_diff:
+                            min_pe_delta_diff = abs(abs(delta) - 0.5)
+                            target_pe_strike = strike
 
         # Map to track added strikes to avoid duplicates
         added_keys = set()
@@ -292,9 +298,10 @@ class MarketDataService:
         add_opt(atm_strike, "CE")
         add_opt(atm_strike, "PE")
         
-        # Priority 3: Surround ATM if not smart selection
-        if not smart_selection:
-            for strike in [atm_strike - step, atm_strike + step]:
+        # Priority 3: Surround ATM with wider range (+/- 10 strikes)
+        # This prevents "Strike NOT FOUND" during rapid market moves
+        for i in range(1, 11):
+            for strike in [atm_strike - (i * step), atm_strike + (i * step)]:
                 add_opt(strike, "CE")
                 add_opt(strike, "PE")
 

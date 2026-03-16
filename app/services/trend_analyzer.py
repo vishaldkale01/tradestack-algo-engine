@@ -1,5 +1,6 @@
 from typing import List, Dict, Any, Tuple, Optional
 from datetime import datetime, time, timedelta
+import numpy as np
 import pandas as pd
 import pandas_ta as ta
 from dataclasses import dataclass, field
@@ -37,6 +38,7 @@ class MarketState:
     pcr: float = 1.0
     cpr: Dict = field(default_factory=lambda: {'tc': 0, 'bc': 0, 'pivot': 0})
     oi_history: List[Dict] = field(default_factory=list) # [{'timestamp': ..., 'pcr': ..., 'call_oi': ..., 'put_oi': ...}]
+    last_oi_surge: Optional[Dict] = None
     last_signal_time: Optional[datetime] = None
 
 class TrendAnalyzer:
@@ -177,11 +179,15 @@ class TrendAnalyzer:
         current_price = last_candle['close']
         
         # --- Filters ---
-        # 1. Time Check
+        # 1. Duplicate Signal Check
+        if state.last_signal_time and state.last_signal_time == timestamp:
+            return {}
+            
+        # 2. Time Check
         if not self._is_time_valid(timestamp.time()):
             return {}
             
-        # 2. Stale Data Check (Max 10s lag allowed for processing)
+        # 3. Stale Data Check (Max 10s lag allowed for processing)
         lag = (datetime.now() - timestamp).total_seconds()
         if lag > 65: # Allow 1 min candle + 5s buffer
              # In backtest this will trigger, so careful. 
@@ -269,11 +275,16 @@ class TrendAnalyzer:
         # Use ALMA for more stable bias (less lag than EMA, more smooth than Price)
         is_uptrend = current_price > vwap and alma9 > ema21
         is_downtrend = current_price < vwap and alma9 < ema21
-        
+
         # Pattern Recognition with Location Sensitivity
         # Identify key levels for current candle
         levels = [vwap, ema9, ema21]
         patterns = identify_patterns(candles, key_levels=levels)
+
+        # Momentum Reversal / Breakthrough
+        # If ADX is very high, we might catch a strong reversal before EMA cross
+        is_momentum_bull = adx > 40 and current_price > vwap and patterns['strong_candle'] == "STRONG_BULL"
+        is_momentum_bear = adx > 40 and current_price < vwap and patterns['strong_candle'] == "STRONG_BEAR"
         
         # Log Technical Context for Parser
         active_patterns = [p for p, val in patterns.items() if val is True]
@@ -283,38 +294,54 @@ class TrendAnalyzer:
         
         self.logger.debug(f"🐛 Technical Context: RSI={rsi:.1f}, ADX={adx:.1f}, ALMA={alma9:.1f}, ZScore={zscore:.2f}, VWAP={vwap:.1f}, EMA21={ema21:.1f}, Pattern={pattern_str}")
 
-        # Strategy 1: Trend Pullback / Continuation
+        # Strategy 1: Trend Pullback / Continuation / Momentum Reversal
         # Pre-req: ADX >= 20 (Trend exists)
-        rejection_reason = "No Trend (ADX < 20)" if adx < 20 else "No Setup/Pattern"
-        
-        if adx >= 20: 
-            if is_uptrend:
+        if adx < 20:
+            rejection_reason = f"No Trend (ADX={adx:.1f} < 20)"
+        else:
+            # Determine specific rejection reason if no setups trigger
+            if current_price <= vwap:
+                rejection_reason = "Trend Filter: Price below VWAP"
+            elif alma9 <= ema21:
+                rejection_reason = "Trend Filter: ALMA below EMA21"
+            else:
+                rejection_reason = "No Setup/Pattern"
+
+            # 1. Bullish Opportunities
+            if is_uptrend or is_momentum_bull:
                 # Hammer or Bullish Engulfing or Momentum
                 if patterns['is_bullish_engulfing'] or patterns['is_hammer'] or patterns['strong_candle'] == "STRONG_BULL":
-                    # Validation: Must be near EMA 9/21 (Value Area) OR Strong Momentum (High ADX)
-                    is_momentum = adx > 40 and patterns['strong_candle'] == "STRONG_BULL"
+                    # Validation: Must be near EMA 9/21 (Value Area) OR Strong Momentum
+                    # Momentum reversal doesn't need "Value Area" since it's an aggressive breakout/turn
+                    is_momentum = is_momentum_bull or (adx > 45 and patterns['strong_candle'] == "STRONG_BULL")
                     
-                    # Phase 2: Volume Confirmation (1.5x Multiplier)
-                    if patterns['volume_ratio'] < 1.3 and not is_momentum: # Slightly relaxed volume for pullbacks
+                    # Phase 2: Volume Confirmation
+                    if patterns['volume_ratio'] < 1.3 and not is_momentum: 
                         rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
                     elif patterns.get('ham_at_level') or patterns['is_bullish_engulfing'] or is_momentum:
                         signal = "BUY_CALL"
-                        setup = "TREND_CONTINUATION" if is_momentum else "TREND_PULLBACK"
+                        setup = "MOMENTUM_ENTRY" if is_momentum_bull else ("TREND_CONTINUATION" if adx > 40 else "TREND_PULLBACK")
                         score += 4 
                         
                         # TF5 Confirmation
                         if tf5_trend == "BULLISH": score += 2
                         elif tf5_trend == "BEARISH": score -= 2
 
-            elif is_downtrend:
+            # 2. Bearish Opportunities
+            elif is_downtrend or is_momentum_bear:
+                if current_price >= vwap:
+                    rejection_reason = "Trend Filter: Price above VWAP"
+                elif alma9 >= ema21:
+                    rejection_reason = "Trend Filter: ALMA above EMA21"
+                
                 if patterns['is_bearish_engulfing'] or patterns['is_shooting_star'] or patterns['strong_candle'] == "STRONG_BEAR":
-                     is_momentum = adx > 40 and patterns['strong_candle'] == "STRONG_BEAR"
+                     is_momentum = is_momentum_bear or (adx > 45 and patterns['strong_candle'] == "STRONG_BEAR")
                      
                      if patterns['volume_ratio'] < 1.3 and not is_momentum:
                         rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
                      elif patterns.get('ss_at_level') or patterns['is_bearish_engulfing'] or is_momentum:
                         signal = "BUY_PUT"
-                        setup = "TREND_CONTINUATION" if is_momentum else "TREND_PULLBACK"
+                        setup = "MOMENTUM_ENTRY" if is_momentum_bear else ("TREND_CONTINUATION" if adx > 40 else "TREND_PULLBACK")
                         score += 4
                         
                         # TF5 Confirmation
@@ -426,29 +453,47 @@ class TrendAnalyzer:
             score -= 1 # Penalize if low volume
             
         # New Filter: OI Surge Support
-        if hasattr(state, 'last_oi_surge'):
+        if state.last_oi_surge:
              time_since_surge = (timestamp - state.last_oi_surge['time']).total_seconds()
              if time_since_surge < 600: # Surge in last 10 mins
                   score += 2
                   print(f"[BONUS] OI Surge detected ({state.last_oi_surge['pct']:.1%}) - boosting confidence")
             
         # New Filter: RSI Extremes
-        if adx < 40: # Only penalize extremes if trend is not exceptionally strong
-            if rsi > 70 and signal == "BUY_CALL":
-                score -= 3 # Don't buy in overbought territory unless massive momentum
-            if rsi < 30 and signal == "BUY_PUT":
-                score -= 3 # Don't sell in oversold territory
-                
+        # Only penalize RSI extremes in WEAK trends (ADX < 45).
+        # In strong trends, RSI can stay extreme for a long time — that's normal momentum.
+        if adx < 45:
+            if rsi > 75 and signal == "BUY_CALL":
+                score -= 2
+            if rsi < 25 and signal == "BUY_PUT":
+                score -= 2
+
         # --- SciPy Z-Score Filter (Extreme Move Check) ---
+        # Purpose: Avoid CHASING sudden spikes (1-2 candle moves).
+        # In a SUSTAINED trend, Z-Score stays extreme naturally — don't penalize that.
+        # If 3+ of the last 5 candles had extreme Z-Score + ADX ≥ 25 → it's a trend, not a spike.
+        recent_z = df['zscore20'].dropna().tail(5).values
+        z_sustained = (len(recent_z) >= 3) and (np.sum(np.abs(recent_z) > 2.0) >= 3)
+
         if zscore > 2.0 and signal == "BUY_CALL":
-            penalty = 5 if adx < 40 else 2 # Reduce penalty for strong trends
+            if z_sustained and adx >= 25:
+                penalty = 1  # Sustained uptrend — barely penalize
+            elif adx >= 40:
+                penalty = 2  # Strong trend — light penalty
+            else:
+                penalty = 4  # Sudden spike in weak trend — penalize
             score -= penalty
-            self.logger.mandatory(f"Z-Score {zscore:.2f} high for BUY_CALL. Penalty: {penalty}")
-        
+            self.logger.mandatory(f"Z-Score {zscore:.2f} high for BUY_CALL. Penalty: {penalty} (sustained={z_sustained})")
+
         if zscore < -2.0 and signal == "BUY_PUT":
-            penalty = 5 if adx < 40 else 2
+            if z_sustained and adx >= 25:
+                penalty = 1  # Sustained downtrend — barely penalize
+            elif adx >= 40:
+                penalty = 2  # Strong trend — light penalty
+            else:
+                penalty = 4  # Sudden spike in weak trend — penalize
             score -= penalty
-            self.logger.mandatory(f"Z-Score {zscore:.2f} low for BUY_PUT. Penalty: {penalty}")
+            self.logger.mandatory(f"Z-Score {zscore:.2f} low for BUY_PUT. Penalty: {penalty} (sustained={z_sustained})")
             
         if is_strong_candle(last_candle): score += 1
         
@@ -478,6 +523,10 @@ class TrendAnalyzer:
             "adx": adx,
             "vol_ratio": patterns['volume_ratio']
         }
+        
+        # Mark as signaled to prevent duplicates on the same candle
+        state.last_signal_time = timestamp
+        
         self.logger.mandatory(f"[ANALYSIS] {symbol}: {signal} | Setup: {setup} | Score: {score} | Vol: {patterns['volume_ratio']:.2f}x")
         return res
 
