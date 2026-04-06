@@ -17,7 +17,8 @@ analyze_pattern = re.compile(r"\[(.*?)\] \[Trader.*?\] \[(?:INFO|DEBUG).*?\] .*?
 processing_pattern = re.compile(r"\[Analyzer.*?\] \[DEBUG.*?\] .*? Processing 1-min candle for (.*?) \(C=(.*?)\)")
 context_pattern = re.compile(r"Technical Context: RSI=(.*?), ADX=(.*?), ALMA=(.*?), ZScore=(.*?),(?: VWAP=(.*?), EMA21=(.*?),)? Pattern=(.*)")
 analysis_pattern = re.compile(r"\[ANALYSIS\] (.*?): (.*?) \| (.*)")
-signal_line_pattern = re.compile(r"SIGNAL: (.*?) @ (.*?) \| Strike: (.*?) \| Score: (.*)")
+signal_line_pattern = re.compile(r"SIGNAL: (.*?) \| IndexPrice: (.*?) \| Strike: (.*?) \| Score: (.*)")
+execution_pattern = re.compile(r"EXECUTION_LTP: (.*?) @ (.*)")
 ohlc_pattern = re.compile(r"'interval': 'I1', 'open': (.*?), 'high': (.*?), 'low': (.*?), 'close': (.*?),")
 
 def get_status(row):
@@ -62,6 +63,8 @@ def parse_log_to_df(log_file_path):
                             "VWAP": "N/A",
                             "EMA21": "N/A",
                             "Pattern": "None",
+                            "Index Price": 0.0,
+                            "Execution LTP": "N/A",
                             "Selected Strike": "N/A",
                             "System Signal": "NONE",
                             "System Score": 0,
@@ -125,13 +128,25 @@ def parse_log_to_df(log_file_path):
                                 records[key]["System Reason"] = details
                     continue
 
-                # 6. Strike/Instrument Detail Line
+                # 6. Strike/Instrument Detail Line (Updated format)
                 sig_line_match = signal_line_pattern.search(line)
                 if sig_line_match:
                     for key in reversed(recent_keys):
-                        if records[key]["System Signal"] != "NONE":
+                        if records[key]["System Signal"] == "NONE": # Match to the current analysis
+                            records[key]["System Signal"] = sig_line_match.group(1).strip()
+                            records[key]["Index Price"] = float(sig_line_match.group(2))
                             records[key]["Selected Strike"] = sig_line_match.group(3).strip()
+                            records[key]["System Score"] = int(sig_line_match.group(4))
                             break
+                    continue
+
+                # 7. Execution LTP Line (New)
+                exec_match = execution_pattern.search(line)
+                if exec_match:
+                    for key in reversed(recent_keys):
+                        if records[key]["Selected Strike"] != "N/A":
+                             records[key]["Execution LTP"] = exec_match.group(2).strip()
+                             break
                     continue
 
     except Exception as e:
@@ -154,11 +169,79 @@ def parse_log_to_df(log_file_path):
     df["Status"] = df.apply(get_status, axis=1)
 
     # Reorder columns
-    cols = ["Log Time", "Candle Time", "Symbol", "Open", "Close", "RSI", "ADX", "ALMA", "VWAP", "EMA21", "ZScore", "Pattern", "Selected Strike", "System Signal", "System Score", "Status", "System Reason"]
+    cols = ["Log Time", "Candle Time", "Symbol", "Open", "Close", "RSI", "ADX", "ALMA", "VWAP", "EMA21", "ZScore", "Pattern", "Index Price", "Selected Strike", "Execution LTP", "System Signal", "System Score", "Status", "System Reason"]
     df = df[[c for c in cols if c in df.columns]]
     
     print(f"  -> Parsed {len(df)} records.")
     return df
+
+def extract_logs_to_df(log_file_path):
+    """Extracts important log lines into a structured dataframe."""
+    print(f"Extracting logs from {log_file_path}...")
+    log_records = []
+    
+    # Patterns for important log categories
+    important_keywords = ["SIGNAL:", "EXECUTION_LTP:", "MANDATORY", "ERROR", "WARN", "START", "STOP", "RECOVERY", "REJECTED", "SUCCESS", "Trade Update"]
+    
+    try:
+        with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as file:
+            for line in file:
+                # Basic check for timestamp [YYYY-MM-DD HH:MM:SS]
+                ts_match = re.search(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}.*?)\]", line)
+                if ts_match:
+                    timestamp = ts_match.group(1)
+                    # Check if line contains any important keyword
+                    if any(kw in line for kw in important_keywords):
+                        # Extract the message part (after the last bracket)
+                        msg_parts = line.split("] ")
+                        message = msg_parts[-1] if len(msg_parts) > 1 else line
+                        
+                        # Determine Category
+                        category = "INFO"
+                        if "SIGNAL:" in line: category = "SIGNAL"
+                        elif "EXECUTION_LTP:" in line: category = "EXECUTION"
+                        elif "Trade Update" in line: category = "TRADE_UPDATE"
+                        elif "ERROR" in line: category = "ERROR"
+                        elif "WARN" in line: category = "WARN"
+                        elif "SUCCESS" in line: category = "SUCCESS"
+                        elif "REJECTED" in line: category = "REJECTION"
+                        elif "MANDATORY" in line: category = "MANDATORY"
+                        
+                        # Extra Detail Extraction for Orders/Trades
+                        order_id = "N/A"
+                        instrument = "N/A"
+                        if "Order SUCCESS" in line or "Order REJECTED" in line:
+                            oid_match = re.search(r"OrderID: (.*?)(?:$|\s|\|)", line)
+                            inst_match = re.search(r"Order (?:SUCCESS|REJECTED): (.*?)(?:$|\s|\|)", line)
+                            if oid_match: order_id = oid_match.group(1).strip()
+                            if inst_match: instrument = inst_match.group(1).strip()
+                        
+                        if "Trade Update" in line:
+                            # Extract action and reason from the dict-like string
+                            action_match = re.search(r"'action': '(.*?)'", line)
+                            reason_match = re.search(r"'reason': '(.*?)'", line)
+                            price_match = re.search(r"'price': (?:np\.float64\()?([\d.]+)\)?", line)
+                            
+                            details = []
+                            if action_match: details.append(action_match.group(1))
+                            if reason_match: details.append(reason_match.group(1))
+                            if price_match: details.append(f"@{price_match.group(1)}")
+                            instrument = " ".join(details)
+
+                        log_records.append({
+                            "Timestamp": timestamp,
+                            "Category": category,
+                            "Instrument": instrument,
+                            "OrderID": order_id,
+                            "Message": message.strip()
+                        })
+    except Exception as e:
+        print(f"Error extracting logs: {e}")
+        
+    if not log_records:
+        return None
+    
+    return pd.DataFrame(log_records)
 
 def generate_summary_df(df_dict):
     """Generates a summary dataframe aggregating data across all sheets."""
@@ -276,6 +359,26 @@ def save_formatted_excel(df_dict, output_xlsx_path):
                 score_col = get_column_letter(score_idx)
                 worksheet.conditional_formatting.add(f"{score_col}2:{score_col}{max_row}",
                     CellIsRule(operator='greaterThanOrEqual', formula=['4'], fill=green_fill))
+            
+            # Special formatting for Log sheets
+            if "_Logs" in sheet_name:
+                if "Category" in df.columns:
+                    cat_idx = list(df.columns).index("Category") + 1
+                    cat_col = get_column_letter(cat_idx)
+                    max_row = len(df) + 1
+                    
+                    worksheet.conditional_formatting.add(f"{cat_col}2:{cat_col}{max_row}",
+                        CellIsRule(operator='equal', formula=['"SIGNAL"'], fill=green_fill))
+                    worksheet.conditional_formatting.add(f"{cat_col}2:{cat_col}{max_row}",
+                        CellIsRule(operator='equal', formula=['"EXECUTION"'], fill=green_fill))
+                    worksheet.conditional_formatting.add(f"{cat_col}2:{cat_col}{max_row}",
+                        CellIsRule(operator='equal', formula=['"SUCCESS"'], fill=green_fill))
+                    worksheet.conditional_formatting.add(f"{cat_col}2:{cat_col}{max_row}",
+                        CellIsRule(operator='equal', formula=['"TRADE_UPDATE"'], fill=gray_fill))
+                    worksheet.conditional_formatting.add(f"{cat_col}2:{cat_col}{max_row}",
+                        CellIsRule(operator='equal', formula=['"ERROR"'], fill=red_fill))
+                    worksheet.conditional_formatting.add(f"{cat_col}2:{cat_col}{max_row}",
+                        CellIsRule(operator='equal', formula=['"WARN"'], fill=red_fill))
 
         writer.close()
         print(f"Successfully saved tracking master report to {output_xlsx_path}")
@@ -302,6 +405,10 @@ def build_master_report(logs_dir=r"logs", output_path=r"logs\master_trading_repo
         df = parse_log_to_df(log_file)
         if df is not None and not df.empty:
             df_dict[date_str] = df
+            
+        logs_df = extract_logs_to_df(log_file)
+        if logs_df is not None and not logs_df.empty:
+            df_dict[f"{date_str}_Logs"] = logs_df
             
     if not df_dict:
         print("No log files parsed successfully. Master report not created.")
@@ -343,7 +450,12 @@ def append_to_master(log_file, master_file=r"logs\master_trading_report.xlsx"):
             
     # 3. Add/Update the current date's data
     df_dict[date_str] = new_df
-    print(f"Injecting data for sheet: [{date_str}]")
+    
+    logs_df = extract_logs_to_df(log_file)
+    if logs_df is not None and not logs_df.empty:
+        df_dict[f"{date_str}_Logs"] = logs_df
+        
+    print(f"Injecting data for sheet: [{date_str}] and [{date_str}_Logs]")
     
     # 4. Save formatted (this will overwrite and recalculate the Dashboard)
     save_formatted_excel(df_dict, master_file)
@@ -352,7 +464,11 @@ def parse_single_file(log_path, out_path):
     print(f"\n[PARSING SINGLE FILE]")
     df = parse_log_to_df(log_path)
     if df is not None:
-        save_formatted_excel({'Signal Analysis': df}, out_path)
+        log_df = extract_logs_to_df(log_path)
+        output_data = {'Signal Analysis': df}
+        if log_df is not None:
+             output_data['Trading Logs'] = log_df
+        save_formatted_excel(output_data, out_path)
 
 def interactive_menu():
     while True:

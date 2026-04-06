@@ -102,6 +102,14 @@ class UserTrader:
                 
                 if is_index and ltp > 0:
                     self.logger.debug(f"Received Index Tick: {instrument_key} @ {ltp}")
+                elif ltp > 0:
+                    # Update option price cache if it's in our strike metadata
+                    # This ensures PnL is calculated on live data, not stale 5-min snapshots
+                    for label, meta in self.strike_metadata.items():
+                        if meta.get('instrument_key') == instrument_key:
+                            meta['ltp'] = ltp
+                            # self.logger.debug(f"Updated Live Price for {label}: {ltp}")
+                            break
                 
                 if not ltp or ltp == 0:
                     # Only log skipping if we've tried all sources
@@ -192,18 +200,37 @@ class UserTrader:
                                 tag="EXIT"
                             )
                             
-                            # Calculate PnL
+                            # Calculate PnL using ACTUAL OPTION PRICE
+                            # Find the LTP for the active trade's symbol
+                            # We search in strike_metadata map
+                            exit_option_price = 0.0
+                            for label, meta in self.strike_metadata.items():
+                                if meta.get('instrument_key') == self.active_trade.trade.symbol:
+                                    exit_option_price = meta.get('ltp', 0)
+                                    break
+                            
+                            # Fallback if not in metadata (e.g. if we just unsubscribed or it's missing)
+                            if exit_option_price == 0:
+                                exit_option_price = float(price) # This is a LAST RESORT and might still be index if logic is flawed
+                                # But actually 'price' from actions for SL/Target is INDEX price.
+                                # Let's be more robust: if exit_option_price is 0, we use entry price as fallback to avoid millions in PnL
+                                if exit_option_price > 10000: # Clearly index price
+                                    exit_option_price = self.active_trade.entry_price 
+                                    self.logger.warning(f"Option LTP not found for {self.active_trade.trade.symbol}. Using entry price as fallback for PnL.")
+
                             entry = self.active_trade.entry_price
-                            pnl = (price - entry) if self.active_trade.trade.trade_type == TradeType.CALL else (entry - price)
-                            pnl_amt = pnl * self.active_trade.trade.quantity
+                            # For Long CALL or Long PUT, PnL = (Exit - Entry) * Qty
+                            pnl_amt = float((exit_option_price - entry) * self.active_trade.trade.quantity)
                             
                             await self.risk_engine.record_trade(pnl_amt)
                             
                             # Update Persistence
                             self.active_trade.trade.status = TradeStatus.CLOSED
                             self.active_trade.trade.exit.time = datetime.now()
-                            self.active_trade.trade.exit.price = price
-                            self.active_trade.trade.pnl.absolute = pnl_amt
+                            self.active_trade.trade.exit.price = float(exit_option_price)
+                            self.active_trade.trade.exit.order_id = exit_resp.get("data", {}).get("order_id")
+                            self.active_trade.trade.exit.reason = reason
+                            self.active_trade.trade.pnl.absolute = float(pnl_amt)
                             
                             db = await get_database()
                             await db.trades.update_one(
@@ -230,14 +257,16 @@ class UserTrader:
                         if signal:
                             # Log Signal for Audit
                             db = await get_database()
-                            await db.signals.insert_one({
+                            signal_record = {
                                 "user_id": self.user_id,
                                 "timestamp": datetime.now(),
                                 "instrument": instrument_key,
                                 "candle": candle,
                                 "signal_data": signal,
                                 "latency_ms": latency_ms
-                            })
+                            }
+                            insert_result = await db.signals.insert_one(signal_record)
+                            signal["signal_id"] = str(insert_result.inserted_id) # Attach DB ID
                             
                             if signal.get("signal") in ["BUY_CALL", "BUY_PUT"]:
                                 await self.handle_signal(signal)
@@ -367,7 +396,7 @@ class UserTrader:
         qty = int(lots * self.lot_size)
         txn_type = "BUY"
 
-        self.logger.mandatory(f"SIGNAL: {signal['signal']} @ {signal['entry_price']:.2f} | Strike: {strike_key} ({strike_label}) | Score: {confidence}")
+        self.logger.mandatory(f"SIGNAL: {signal['signal']} | IndexPrice: {signal['entry_price']:.2f} | Strike: {strike_key} ({strike_label}) | Score: {confidence}")
         
         # Execute (Slippage Protection: Use Limit Order with 2% buffer instead of strict MARKET)
         # Entry price is from the Index signal. Our actual option LTP might be different. 
@@ -397,19 +426,25 @@ class UserTrader:
 
         order_id = order_resp.get("data", {}).get("order_id")
         
+        # New: Log actual Option Execution LTP for the parser
+        self.logger.mandatory(f"EXECUTION_LTP: {instrument_key_to_trade} @ {option_ltp if option_ltp > 0 else 'MARKET'}")
+        
         # 3. Create Virtual Trade Wrapper
         trade_type = TradeType.CALL if "CALL" in signal['signal'] else TradeType.PUT
         v_trade = VirtualTrade(
             user_id=self.user_id,
             symbol=instrument_key_to_trade,
+            label=strike_label, # Store human readable strike (e.g. 55000_PE)
             trade_type=trade_type,
             quantity=qty,
             mode="PAPER" if self.config.get("PAPER_TRADING", True) else "LIVE",
             status=TradeStatus.SUBMITTED,
             entry=TradeEntry(
-                price=signal['entry_price'],
+                price=option_ltp if option_ltp > 0 else limit_price,
                 order_id=order_id,
-                time=signal.get('timestamp')
+                time=signal.get('timestamp'),
+                signal_id=signal.get('signal_id'),
+                index_price=signal['entry_price']
             ),
             risk_params=RiskParams(
                 initial_sl=signal['stop_loss'],
@@ -536,22 +571,26 @@ class UserTrader:
                     else:
                         print(f"[WARN] WebSocket for {self.user_id} not connected. Skipping subscription update.")
                 
-                # 6. Save Market Snapshot
+                # 6. Save Market Snapshot (Detailed)
                 state = self.analyzer._get_state(symbol_index)
                 if state:
                     db = await get_database()
-                    await db.snapshots.insert_one({
+                    snapshot = {
                         "user_id": self.user_id,
                         "timestamp": datetime.now(),
                         "symbol": symbol_index,
-                        "pcr": pcr,
-                        "spot_price": market_status,
-                        "indicators": {
-                            "vwap": state.vwap['cum_pv'] / state.vwap['cum_vol'] if state.vwap['cum_vol'] > 0 else 0,
-                            # EMA/Supertrend are calculated on the fly in Analyzer, 
-                            # we could store the last calculated values if we cached them.
-                        }
-                    })
+                        "pcr": float(pcr),
+                        "spot_price": float(market_status),
+                        "cpr": state.cpr if state.cpr.get('pivot', 0) > 0 else None,
+                        "indicators": state.last_indicators,
+                        "rejection_reason": state.last_rejection_reason
+                    }
+                    
+                    # Add current VWAP if available
+                    if state.vwap['cum_vol'] > 0:
+                         snapshot["indicators"]["vwap"] = float(state.vwap['cum_pv'] / state.vwap['cum_vol'])
+
+                    await db.snapshots.insert_one(snapshot)
 
                 # Wait 5 minutes
                 await asyncio.sleep(300)

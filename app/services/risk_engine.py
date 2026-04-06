@@ -70,7 +70,7 @@ class RiskEngine:
         
         # Update PnL (Redis has no incrbyfloat, so we read-mod-write or use lua, 
         # but for simple atomic need: incrbyfloat is supported in newer redis-py/server)
-        await redis_manager.redis.incrbyfloat(self.KEY_PNL, pnl)
+        await redis_manager.redis.incrbyfloat(self.KEY_PNL, float(pnl))
         await redis_manager.redis.expire(self.KEY_PNL, 86400) # 24 hours
         
         # Check Stop Loss immediately

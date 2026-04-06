@@ -23,6 +23,7 @@ class TradeEntry(BaseModel):
     price: Optional[float] = None
     time: Optional[datetime] = None
     signal_id: Optional[str] = None
+    index_price: Optional[float] = None
 
 class TradeExit(BaseModel):
     order_id: Optional[str] = None
@@ -50,6 +51,7 @@ class VirtualTrade(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), alias="trade_id")
     user_id: str
     symbol: str
+    label: Optional[str] = None # e.g. "55000_PE"
     trade_type: TradeType
     mode: str = "PAPER"
     status: TradeStatus = TradeStatus.OPEN

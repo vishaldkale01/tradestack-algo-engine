@@ -242,7 +242,7 @@ class UpstoxWebSocket:
             return
 
         if not self.is_connected:
-            self.logger.warn(f"[WS] Cannot subscribe yet: Connection is not active for {self.user_id}")
+            self.logger.warning(f"[WS] Cannot subscribe yet: Connection is not active for {self.user_id}")
             return
 
         if instruments:
@@ -252,7 +252,7 @@ class UpstoxWebSocket:
             except Exception as e:
                 # Log without exception trace for "Not Open" as it's common during startup
                 if "not open" in str(e).lower():
-                    self.logger.warn(f"[WS] Subscription failed: WebSocket is not open for {self.user_id}")
+                    self.logger.warning(f"[WS] Subscription failed: WebSocket is not open for {self.user_id}")
                 else:
                     self.logger.exception("WebSocket Subscribe Error")
 

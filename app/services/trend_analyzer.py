@@ -17,8 +17,8 @@ class Config:
     # Risk & Strategy
     ATR_PERIOD = 14
     ATR_MIN_THRESHOLD = 5.0
-    SL_MULTIPLIER = 1.0
-    TARGET_MULTIPLIER = 1.5
+    SL_MULTIPLIER = 1.5 # Increased from 1.2
+    TARGET_MULTIPLIER = 2.0 # Increased from 1.5
     
     # Time Windows
     TIME_MORNING_START = time(9, 20) # Allow 5 mins for settlement
@@ -27,7 +27,7 @@ class Config:
     TIME_AFTERNOON_END = time(15, 0)
     
     # Selection
-    MIN_SCORE = 5 # Stricter
+    MIN_SCORE = 6 # Stricter (Raised from 5)
 
 @dataclass
 class MarketState:
@@ -40,6 +40,8 @@ class MarketState:
     oi_history: List[Dict] = field(default_factory=list) # [{'timestamp': ..., 'pcr': ..., 'call_oi': ..., 'put_oi': ...}]
     last_oi_surge: Optional[Dict] = None
     last_signal_time: Optional[datetime] = None
+    last_indicators: Dict = field(default_factory=dict)
+    last_rejection_reason: str = "N/A"
 
 class TrendAnalyzer:
     """
@@ -276,6 +278,19 @@ class TrendAnalyzer:
         is_uptrend = current_price > vwap and alma9 > ema21
         is_downtrend = current_price < vwap and alma9 < ema21
 
+        # Cache indicators for snapshots (ensures standard floats)
+        state.last_indicators = {
+            "rsi": float(rsi) if not pd.isna(rsi) else 0.0,
+            "adx": float(adx) if not pd.isna(adx) else 0.0,
+            "atr": float(atr) if not pd.isna(atr) else 0.0,
+            "ema9": float(ema9) if not pd.isna(ema9) else 0.0,
+            "ema21": float(ema21) if not pd.isna(ema21) else 0.0,
+            "alma9": float(alma9) if not pd.isna(alma9) else 0.0,
+            "zscore": float(zscore) if not pd.isna(zscore) else 0.0,
+            "st_dir": int(st_dir),
+            "tf5_trend": tf5_trend
+        }
+
         # Pattern Recognition with Location Sensitivity
         # Identify key levels for current candle
         levels = [vwap, ema9, ema21]
@@ -429,7 +444,10 @@ class TrendAnalyzer:
         # --- Scoring & Filtering ---
         if signal == "NEUTRAL":
             self.logger.info(f"[ANALYSIS] {symbol}: NEUTRAL | {rejection_reason}")
+            state.last_rejection_reason = rejection_reason
             return {}
+        
+        state.last_rejection_reason = "SIGNAL_GENERATED"
             
         # Confluence Bonuses
         # OI Trend Analysis
@@ -462,11 +480,16 @@ class TrendAnalyzer:
         # New Filter: RSI Extremes
         # Only penalize RSI extremes in WEAK trends (ADX < 45).
         # In strong trends, RSI can stay extreme for a long time — that's normal momentum.
-        if adx < 45:
-            if rsi > 75 and signal == "BUY_CALL":
-                score -= 2
-            if rsi < 25 and signal == "BUY_PUT":
-                score -= 2
+        # New Filter: RSI Extremes
+        # Stricter for "Perfect" signals as requested by user.
+        # Penalize RSI extremes especially when volume is baseline (<= 1.0x).
+        vol_boost = patterns.get('volume_ratio', 1.0)
+        
+        if adx < 45 or vol_boost <= 1.1:
+            if rsi > 70 and signal == "BUY_CALL": # Tightened from 75
+                score -= 3 # Increased penalty
+            if rsi < 30 and signal == "BUY_PUT": # Tightened from 25
+                score -= 3
 
         # --- SciPy Z-Score Filter (Extreme Move Check) ---
         # Purpose: Avoid CHASING sudden spikes (1-2 candle moves).
@@ -503,8 +526,8 @@ class TrendAnalyzer:
             return {"signal": "IGNORED", "reason": reason}
             
         # --- Targets (Phase 2: Dynamic ATR-based) ---
-        sl_points = atr * 1.2 # Increased from 1.0 (Phase 2)
-        tg_points = atr * 1.8 # Increased from 1.5 (Phase 2)
+        sl_points = atr * Config.SL_MULTIPLIER 
+        tg_points = atr * Config.TARGET_MULTIPLIER
         
         # Fallback if ATR is nan/zero
         if pd.isna(sl_points) or sl_points == 0:
