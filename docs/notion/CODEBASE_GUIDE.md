@@ -59,7 +59,17 @@ if adx < 45 or vol_boost <= 1.1:
 
 ---
 
-## 🔐 5. Security & Persistence
+## ⚡ 5. Bank Nifty Scalping Optimizations (Impulse)
+The system incorporates strict rule-based constraints customized for momentum option buying on Bank Nifty:
+
+1. **Impulse Filter**: Entries demand both the EMA-5 and MACD histogram to slope favorably (`impulse_long_allowed`). Exits are ruthless: the moment **either** turns against the trade, a Market Exit is triggered (`check_momentum_exit` in `trend_analyzer.py`).
+2. **Time Exclusions**: Execution restricts solely to the most volatile windows: Open (9:15-10:15) and Final Hour (14:30-15:30), explicitly avoiding the noise of the 12-2 PM lunch slump.
+3. **Hard 5-Min Alignment**: Signals must be strictly supported by the 5-Minute timeframe's EMA-21 trend bias.
+4. **Delta & Risk Constraints**: ATM options strictly target a Delta of `0.65` for optimal gamma tracking, protected by an immediate 1.5x ATR trailing stop (`trade_lifecycle_manager.py`).
+
+---
+
+## 🔐 6. Security & Persistence
 -   **Environment Blocks**: All API keys and tokens are pulled from `.env`.
 -   **MongoDB Schemas**: Signals and trades are stored in flexible JSON documents for easy querying.
 

@@ -9,6 +9,63 @@ from app.utils.patterns import identify_patterns, is_strong_candle
 from app.utils.math_utils import calculate_alma, calculate_zscore
 from app.utils.logger import CustomLogger
 
+def get_pivots_with_indices(series: np.ndarray, is_high: bool) -> List[Tuple[int, float]]:
+    pivots = []
+    # Using a 5-bar fractal window: 2 bars on each side for professional use
+    for i in range(2, len(series) - 2):
+        if is_high:
+            if series[i] > series[i-1] and series[i] > series[i-2] and series[i] > series[i+1] and series[i] > series[i+2]:
+                pivots.append((i, series[i]))
+        else:
+            if series[i] < series[i-1] and series[i] < series[i-2] and series[i] < series[i+1] and series[i] < series[i+2]:
+                pivots.append((i, series[i]))
+    return pivots
+
+def check_dow_theory_and_divergence(df: pd.DataFrame) -> Tuple[str, int]:
+    if len(df) < 15:
+        return "SIDEWAYS", 0
+        
+    highs = df['high'].values
+    lows = df['low'].values
+    if 'macdh' not in df.columns:
+        df['macdh'] = 0
+    macdh = df['macdh'].values
+    
+    rsi = df['rsi'].values if 'rsi' in df.columns else np.zeros_like(highs)
+    stoch_k = df['stoch_k'].values if 'stoch_k' in df.columns else np.zeros_like(highs)
+    
+    pivot_highs = get_pivots_with_indices(highs, True)
+    pivot_lows = get_pivots_with_indices(lows, False)
+    
+    dow_bias = "SIDEWAYS"
+    divergence_score = 0
+    
+    if len(pivot_highs) >= 2 and len(pivot_lows) >= 2:
+        last_ph_idx, last_ph = pivot_highs[-1]
+        prev_ph_idx, prev_ph = pivot_highs[-2]
+        last_pl_idx, last_pl = pivot_lows[-1]
+        prev_pl_idx, prev_pl = pivot_lows[-2]
+        
+        if last_ph > prev_ph and last_pl > prev_pl:
+            dow_bias = "UPTREND"
+        elif last_ph < prev_ph and last_pl < prev_pl:
+            dow_bias = "DOWNTREND"
+            
+        # Divergence checks (+/- 4 score)
+        if dow_bias == "UPTREND" or (last_ph > prev_ph):
+            if macdh[last_ph_idx] < macdh[prev_ph_idx]:
+                divergence_score -= 2
+            if rsi[last_ph_idx] < rsi[prev_ph_idx] or stoch_k[last_ph_idx] < stoch_k[prev_ph_idx]:
+                divergence_score -= 2
+                
+        if dow_bias == "DOWNTREND" or (last_pl < prev_pl):
+            if macdh[last_pl_idx] > macdh[prev_pl_idx]:
+                divergence_score += 2
+            if rsi[last_pl_idx] > rsi[prev_pl_idx] or stoch_k[last_pl_idx] > stoch_k[prev_pl_idx]:
+                divergence_score += 2
+                
+    return dow_bias, divergence_score
+
 # -----------------------------------------------------------------------------
 # CONSTANTS & CONFIGURATION
 # -----------------------------------------------------------------------------
@@ -18,13 +75,14 @@ class Config:
     ATR_PERIOD = 14
     ATR_MIN_THRESHOLD = 5.0
     SL_MULTIPLIER = 1.5 # Increased from 1.2
-    TARGET_MULTIPLIER = 2.0 # Increased from 1.5
+    TARGET_MULTIPLIER = 2.25 # Enforcing >1.5 RR ratio per NCFM workbook
+    
     
     # Time Windows
-    TIME_MORNING_START = time(9, 20) # Allow 5 mins for settlement
-    TIME_MORNING_END = time(11, 30)
-    TIME_AFTERNOON_START = time(13, 15)
-    TIME_AFTERNOON_END = time(15, 0)
+    TIME_MORNING_START = time(9, 15) # From open
+    TIME_MORNING_END = time(10, 15) # First Hour cutoff
+    TIME_AFTERNOON_START = time(14, 30) # Final Hour restart
+    TIME_AFTERNOON_END = time(15, 30) # Until close
     
     # Selection
     MIN_SCORE = 6 # Stricter (Raised from 5)
@@ -219,15 +277,36 @@ class TrendAnalyzer:
 
         # --- Indicator Calculation (1min) ---
         df = pd.DataFrame(candles)
+        df['ema5'] = df.ta.ema(length=5)
         df['ema9'] = df.ta.ema(length=9)
         df['ema21'] = df.ta.ema(length=21)
         df['rsi'] = df.ta.rsi(length=14)
         df['atr'] = df.ta.atr(length=Config.ATR_PERIOD)
         
+        # Stochastics (14, 3, 3)
+        stoch_df = df.ta.stoch(k=14, d=3, smooth_k=3)
+        if stoch_df is not None and not stoch_df.empty:
+            df['stoch_k'] = stoch_df.iloc[:, 0]
+            df['stoch_d'] = stoch_df.iloc[:, 1]
+        else:
+            df['stoch_k'] = 50
+            df['stoch_d'] = 50
+        
         # --- SciPy/NumPy Advanced Indicators ---
         prices = df['close'].values
         df['alma9'] = calculate_alma(prices, window=9, offset=0.85, sigma=6)
         df['zscore20'] = calculate_zscore(prices, window=20)
+        
+        # MACD
+        macd_df = df.ta.macd(fast=12, slow=26, signal=9)
+        if macd_df is not None and not macd_df.empty:
+            macdh_col = [c for c in macd_df.columns if 'MACDh' in c]
+            if macdh_col:
+                df['macdh'] = macd_df[macdh_col[0]]
+            else:
+                df['macdh'] = 0
+        else:
+            df['macdh'] = 0
         
         # ADX
         adx_df = df.ta.adx(length=14)
@@ -235,6 +314,17 @@ class TrendAnalyzer:
             df['adx'] = adx_df['ADX_14']
         else:
             df['adx'] = 0
+
+        # Bollinger Bands
+        bb_df = df.ta.bbands(length=20, std=2)
+        if bb_df is not None and not bb_df.empty:
+            bb_bw_col = [c for c in bb_df.columns if 'BBB_' in c]
+            if bb_bw_col:
+                df['bb_width'] = bb_df[bb_bw_col[0]]
+            else:
+                df['bb_width'] = 100
+        else:
+            df['bb_width'] = 100
 
         # Supertrend (7, 3) - New Addition
         st = df.ta.supertrend(length=7, multiplier=3)
@@ -262,21 +352,42 @@ class TrendAnalyzer:
         
         # --- Current Values ---
         c = df.iloc[-1]
-        ema9, ema21 = c['ema9'], c['ema21']
+        p = df.iloc[-2] if len(df) > 1 else c
+        
+        ema5, ema9, ema21 = c['ema5'], c['ema9'], c['ema21']
         rsi, adx, atr = c['rsi'], c['adx'], c['atr']
         st_dir = c['st_dir']
         alma9 = c['alma9']
         zscore = c['zscore20']
+        
+        stoch_k, stoch_d = c['stoch_k'], c['stoch_d']
+        prev_stoch_k, prev_stoch_d = p['stoch_k'], p['stoch_d']
+        
+        ema5_slope = ema5 - p['ema5']
+        macdh_slope = c['macdh'] - p['macdh']
+        
+        dow_bias, div_score = check_dow_theory_and_divergence(df)
         
         # --- Logic ---
         signal = "NEUTRAL"
         setup = ""
         score = 0
         
-        # Bias Detection
-        # Use ALMA for more stable bias (less lag than EMA, more smooth than Price)
-        is_uptrend = current_price > vwap and alma9 > ema21
-        is_downtrend = current_price < vwap and alma9 < ema21
+        if div_score != 0:
+            score += div_score
+            self.logger.debug(f"🐛 MACD Divergence detected: score adjustment {div_score}")
+        
+        # Bias Detection: Dow Theory implementation replacing simple EMA filter
+        is_uptrend = dow_bias == "UPTREND" and current_price > vwap
+        is_downtrend = dow_bias == "DOWNTREND" and current_price < vwap
+        
+        # Impulse System Rules
+        impulse_long_allowed = ema5_slope > 0 and macdh_slope > 0
+        impulse_short_allowed = ema5_slope < 0 and macdh_slope < 0
+        
+        # Stochastics triggering
+        stoch_long_trigger = (prev_stoch_k <= prev_stoch_d) and (stoch_k > stoch_d) and (stoch_k < 20)
+        stoch_short_trigger = (prev_stoch_k >= prev_stoch_d) and (stoch_k < stoch_d) and (stoch_k > 80)
 
         # Cache indicators for snapshots (ensures standard floats)
         state.last_indicators = {
@@ -314,54 +425,57 @@ class TrendAnalyzer:
         if adx < 20:
             rejection_reason = f"No Trend (ADX={adx:.1f} < 20)"
         else:
-            # Determine specific rejection reason if no setups trigger
+            # Specific rejection tests
             if current_price <= vwap:
                 rejection_reason = "Trend Filter: Price below VWAP"
-            elif alma9 <= ema21:
-                rejection_reason = "Trend Filter: ALMA below EMA21"
+            elif not is_uptrend and not is_downtrend:
+                rejection_reason = "Trend Filter: Dow Theory bias is SIDEWAYS"
             else:
                 rejection_reason = "No Setup/Pattern"
 
-            # 1. Bullish Opportunities
-            if is_uptrend or is_momentum_bull:
-                # Hammer or Bullish Engulfing or Momentum
-                if patterns['is_bullish_engulfing'] or patterns['is_hammer'] or patterns['strong_candle'] == "STRONG_BULL":
-                    # Validation: Must be near EMA 9/21 (Value Area) OR Strong Momentum
-                    # Momentum reversal doesn't need "Value Area" since it's an aggressive breakout/turn
-                    is_momentum = is_momentum_bull or (adx > 45 and patterns['strong_candle'] == "STRONG_BULL")
-                    
-                    # Phase 2: Volume Confirmation
-                    if patterns['volume_ratio'] < 1.3 and not is_momentum: 
-                        rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
-                    elif patterns.get('ham_at_level') or patterns['is_bullish_engulfing'] or is_momentum:
-                        signal = "BUY_CALL"
-                        setup = "MOMENTUM_ENTRY" if is_momentum_bull else ("TREND_CONTINUATION" if adx > 40 else "TREND_PULLBACK")
-                        score += 4 
-                        
-                        # TF5 Confirmation
-                        if tf5_trend == "BULLISH": score += 2
-                        elif tf5_trend == "BEARISH": score -= 2
+            # Strict Impulse System & Stochastic Validation (Hyper-Scalping)
+            if impulse_long_allowed and stoch_long_trigger and is_uptrend:
+                 signal = "BUY_CALL"
+                 setup = "IMPULSE_SCALP"
+                 score += 5
+            elif impulse_short_allowed and stoch_short_trigger and is_downtrend:
+                 signal = "BUY_PUT"
+                 setup = "IMPULSE_SCALP"
+                 score += 5
+                 
+            # Fallback to existing momentum breakouts if impulse not triggered
+            if signal == "NEUTRAL":
+                # 1. Bullish Opportunities
+                if is_uptrend or is_momentum_bull:
+                    # Hammer or Bullish Engulfing or Momentum
+                    if patterns['is_bullish_engulfing'] or patterns['is_hammer'] or patterns['strong_candle'] == "STRONG_BULL":
+                        is_momentum = is_momentum_bull or (adx > 45 and patterns['strong_candle'] == "STRONG_BULL")
+                        if patterns['volume_ratio'] < 1.3 and not is_momentum: 
+                            rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
+                        elif patterns.get('ham_at_level') or patterns['is_bullish_engulfing'] or is_momentum:
+                            signal = "BUY_CALL"
+                            setup = "MOMENTUM_ENTRY" if is_momentum_bull else ("TREND_CONTINUATION" if adx > 40 else "TREND_PULLBACK")
+                            score += 4 
+                            if tf5_trend == "BULLISH": score += 2
+                            elif tf5_trend == "BEARISH": score -= 2
 
-            # 2. Bearish Opportunities
-            elif is_downtrend or is_momentum_bear:
-                if current_price >= vwap:
-                    rejection_reason = "Trend Filter: Price above VWAP"
-                elif alma9 >= ema21:
-                    rejection_reason = "Trend Filter: ALMA above EMA21"
-                
-                if patterns['is_bearish_engulfing'] or patterns['is_shooting_star'] or patterns['strong_candle'] == "STRONG_BEAR":
-                     is_momentum = is_momentum_bear or (adx > 45 and patterns['strong_candle'] == "STRONG_BEAR")
-                     
-                     if patterns['volume_ratio'] < 1.3 and not is_momentum:
-                        rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
-                     elif patterns.get('ss_at_level') or patterns['is_bearish_engulfing'] or is_momentum:
-                        signal = "BUY_PUT"
-                        setup = "MOMENTUM_ENTRY" if is_momentum_bear else ("TREND_CONTINUATION" if adx > 40 else "TREND_PULLBACK")
-                        score += 4
-                        
-                        # TF5 Confirmation
-                        if tf5_trend == "BEARISH": score += 2
-                        elif tf5_trend == "BULLISH": score -= 2
+                # 2. Bearish Opportunities
+                elif is_downtrend or is_momentum_bear:
+                    if current_price >= vwap:
+                        rejection_reason = "Trend Filter: Price above VWAP"
+                    elif not is_downtrend and not is_momentum_bear:
+                        rejection_reason = "Trend Filter: Dow Theory bias is not DOWNTREND"
+                    
+                    if patterns['is_bearish_engulfing'] or patterns['is_shooting_star'] or patterns['strong_candle'] == "STRONG_BEAR":
+                         is_momentum = is_momentum_bear or (adx > 45 and patterns['strong_candle'] == "STRONG_BEAR")
+                         if patterns['volume_ratio'] < 1.3 and not is_momentum:
+                            rejection_reason = f"Low Volume Confirmation ({patterns['volume_ratio']:.2f}x)"
+                         elif patterns.get('ss_at_level') or patterns['is_bearish_engulfing'] or is_momentum:
+                            signal = "BUY_PUT"
+                            setup = "MOMENTUM_ENTRY" if is_momentum_bear else ("TREND_CONTINUATION" if adx > 40 else "TREND_PULLBACK")
+                            score += 4
+                            if tf5_trend == "BEARISH": score += 2
+                            elif tf5_trend == "BULLISH": score -= 2
         
         # Strategy 2: CPR Rejection / Bounce
         # If price touches CPR Top/Bottom and reverses
@@ -396,14 +510,17 @@ class TrendAnalyzer:
 
         # Strategy 4: Inside Bar Breakout
         # Previous candle was an Inside Bar, current candle breaks out in trend direction
-        if len(candles) >= 3 and signal == "NEUTRAL":
+        if len(candles) >= 3 and signal == "NEUTRAL" and adx >= 20: # Require baseline trend
             prev_candle = candles[-2]
             mother_candle = candles[-3]
+            
+            # Requires volume spike OR a completely established trend
+            valid_momentum = patterns.get('has_volume_support') or adx > 25
             
             # Check if previous was inside bar
             if prev_candle['high'] < mother_candle['high'] and prev_candle['low'] > mother_candle['low']:
                 if is_uptrend and current_price > mother_candle['high']: # Broke mother bar high
-                    if patterns['strong_candle'] == "STRONG_BULL" or patterns.get('has_volume_support'):
+                    if patterns['strong_candle'] == "STRONG_BULL" and valid_momentum:
                         signal = "BUY_CALL"
                         setup = "INSIDE_BAR_BREAKOUT"
                         score += 4
@@ -411,7 +528,7 @@ class TrendAnalyzer:
                         elif tf5_trend == "BEARISH": score -= 2
                 
                 elif is_downtrend and current_price < mother_candle['low']: # Broke mother bar low
-                    if patterns['strong_candle'] == "STRONG_BEAR" or patterns.get('has_volume_support'):
+                    if patterns['strong_candle'] == "STRONG_BEAR" and valid_momentum:
                         signal = "BUY_PUT"
                         setup = "INSIDE_BAR_BREAKOUT"
                         score += 4
@@ -419,27 +536,68 @@ class TrendAnalyzer:
                         elif tf5_trend == "BULLISH": score -= 2
 
         # Strategy 5: Compression Breakout
-        # Breaking out of a tight range with strong momentum
-        if len(candles) >= 6 and signal == "NEUTRAL":
-            # Manually check if the previous candle was experiencing range compression
-            prev_candle = candles[-2]
-            curr_range = prev_candle['high'] - prev_candle['low']
-            ranges = [(c['high'] - c['low']) for c in candles[-7:-2]]
-            avg_range = sum(ranges) / len(ranges) if ranges else 1
+        # Breaking out of a tight range with strong momentum (Bollinger Band Squeeze)
+        if len(candles) >= 6 and signal == "NEUTRAL" and adx >= 20: # Require baseline trend
+            # Requires volume spike OR a completely established trend
+            valid_momentum = patterns.get('has_volume_support') or adx > 25
             
-            if curr_range < 0.5 * avg_range: # Previous was compressed
-                if is_uptrend and patterns['strong_candle'] == "STRONG_BULL" and patterns.get('has_volume_support'):
+            # Bollinger Band Squeeze Check
+            bb_widths = df['bb_width'].tail(10).values
+            if len(bb_widths) > 5:
+                # Is the previous period's bandwidth significantly tighter than the 10-period average?
+                curr_bw = bb_widths[-2] 
+                avg_bw = np.mean(bb_widths[:-1])
+                is_squeezed = curr_bw < (avg_bw * 0.8)
+            else:
+                is_squeezed = False
+            
+            if is_squeezed:
+                if is_uptrend and patterns['strong_candle'] == "STRONG_BULL" and valid_momentum:
                     signal = "BUY_CALL"
                     setup = "COMPRESSION_BREAKOUT"
                     score += 4
                     if tf5_trend == "BULLISH": score += 2
                     elif tf5_trend == "BEARISH": score -= 2
-                elif is_downtrend and patterns['strong_candle'] == "STRONG_BEAR" and patterns.get('has_volume_support'):
+                elif is_downtrend and patterns['strong_candle'] == "STRONG_BEAR" and valid_momentum:
                     signal = "BUY_PUT"
                     setup = "COMPRESSION_BREAKOUT"
                     score += 4
                     if tf5_trend == "BEARISH": score += 2
                     elif tf5_trend == "BULLISH": score -= 2
+
+        # Strategy 6: Extreme Doji Reversal (Exhaustion signal at tops/bottoms)
+        # Apply RSI Zone Shifts based on 5m trend as per NCFM WB
+        rsi_overbought = 70 if tf5_trend == "BULLISH" else 60
+        rsi_oversold = 40 if tf5_trend == "BULLISH" else 30
+
+        if signal == "NEUTRAL" and patterns.get('is_doji'):
+            if rsi >= rsi_overbought and current_price > vwap: # Top exhausted
+                 signal = "BUY_PUT"
+                 setup = "DOJI_TOP_REVERSAL"
+                 score += 5
+            elif rsi <= rsi_oversold and current_price < vwap: # Bottom exhausted
+                 signal = "BUY_CALL"
+                 setup = "DOJI_BOTTOM_REVERSAL"
+                 score += 5
+                 
+        # Strategy 7: Double Top / Bottom & Head and Shoulders (M / W formations)
+        if signal == "NEUTRAL":
+            if (patterns.get('is_double_top') or patterns.get('is_hs_top')) and macdh_slope < 0:
+                 signal = "BUY_PUT"
+                 setup = "HS_TOP" if patterns.get('is_hs_top') else "DOUBLE_TOP"
+                 score += 5
+            elif (patterns.get('is_double_bottom') or patterns.get('is_hs_bottom')) and macdh_slope > 0:
+                 signal = "BUY_CALL"
+                 setup = "HS_BOTTOM" if patterns.get('is_hs_bottom') else "DOUBLE_BOTTOM"
+                 score += 5
+
+        # Hard 5m Trend Filter (Rejects setup if contrary to larger momentum)
+        if signal == "BUY_CALL" and tf5_trend == "BEARISH":
+            rejection_reason = "Multi-Timeframe: 5m Trend is Bearish"
+            signal = "NEUTRAL"
+        elif signal == "BUY_PUT" and tf5_trend == "BULLISH":
+            rejection_reason = "Multi-Timeframe: 5m Trend is Bullish"
+            signal = "NEUTRAL"
 
         # --- Scoring & Filtering ---
         if signal == "NEUTRAL":
@@ -480,15 +638,18 @@ class TrendAnalyzer:
         # New Filter: RSI Extremes
         # Only penalize RSI extremes in WEAK trends (ADX < 45).
         # In strong trends, RSI can stay extreme for a long time — that's normal momentum.
-        # New Filter: RSI Extremes
+        # New Filter: Dynamic RSI Extremes Zone Shift
         # Stricter for "Perfect" signals as requested by user.
         # Penalize RSI extremes especially when volume is baseline (<= 1.0x).
         vol_boost = patterns.get('volume_ratio', 1.0)
         
+        rsi_overbought_penalty = 70 if tf5_trend == "BULLISH" else 60
+        rsi_oversold_penalty = 40 if tf5_trend == "BULLISH" else 30
+        
         if adx < 45 or vol_boost <= 1.1:
-            if rsi > 70 and signal == "BUY_CALL": # Tightened from 75
-                score -= 3 # Increased penalty
-            if rsi < 30 and signal == "BUY_PUT": # Tightened from 25
+            if rsi > rsi_overbought_penalty and signal == "BUY_CALL": 
+                score -= 3 
+            if rsi < rsi_oversold_penalty and signal == "BUY_PUT": 
                 score -= 3
 
         # --- SciPy Z-Score Filter (Extreme Move Check) ---
@@ -554,8 +715,48 @@ class TrendAnalyzer:
         return res
 
     def _is_time_valid(self, t: time) -> bool:
+        if time(12, 0) <= t <= time(14, 0): return False # Strict Lunch Slump Avoidance
         if Config.TIME_MORNING_START <= t <= Config.TIME_MORNING_END: return True
         if Config.TIME_AFTERNOON_START <= t <= Config.TIME_AFTERNOON_END: return True
+        return False
+        
+    def check_momentum_exit(self, trade_type: TradeType, candles: List[Dict]) -> bool:
+        """
+        Momentum Exit Strategy:
+        Instantly close the position if either EMA slope or MACD histogram slope 
+        turns against the trade direction.
+        """
+        if len(candles) < 2: return False
+        
+        df = pd.DataFrame(candles[-30:]) # Use last 30 to compute MACD and EMA
+        if len(df) < 5: return False
+        
+        df['ema5'] = df.ta.ema(length=5)
+        macd_df = df.ta.macd(fast=12, slow=26, signal=9)
+        
+        if macd_df is not None and not macd_df.empty:
+            macdh_col = [c for c in macd_df.columns if 'MACDh' in c]
+            if macdh_col:
+                df['macdh'] = macd_df[macdh_col[0]]
+            else:
+                return False
+        else:
+            return False
+            
+        c = df.iloc[-1]
+        p = df.iloc[-2]
+        
+        if pd.isna(c['ema5']) or pd.isna(p['ema5']) or pd.isna(c['macdh']) or pd.isna(p['macdh']):
+            return False
+            
+        ema_slope = c['ema5'] - p['ema5']
+        macd_slope = c['macdh'] - p['macdh']
+        
+        if trade_type == TradeType.CALL:
+            return ema_slope < 0 or macd_slope < 0
+        elif trade_type == TradeType.PUT:
+            return ema_slope > 0 or macd_slope > 0
+            
         return False
 
     def _calculate_vwap(self, state: MarketState, candle: Dict) -> float:

@@ -12,11 +12,11 @@ class RiskEngine:
     - Kill Switch Status
     """
     
-    def __init__(self, user_id: str, max_trades: int = 5, max_loss_amt: float = 2500.0, check_max_trades: bool = True):
+    def __init__(self, user_id: str, total_capital: float = 100000.0, max_risk_per_trade_pct: float = 0.02, max_daily_loss_pct: float = 0.05):
         self.user_id = user_id
-        self.max_trades = max_trades
-        self.max_loss_amt = max_loss_amt
-        self.check_max_trades = False
+        self.total_capital = total_capital
+        self.max_risk_per_trade_pct = max_risk_per_trade_pct
+        self.max_daily_loss_pct = max_daily_loss_pct
         
         # Redis Keys
         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -44,21 +44,40 @@ class RiskEngine:
         }
 
     async def can_trade(self) -> Tuple[bool, str]:
-        """Check if a new trade is allowed"""
+        """Check if a new trade is allowed based on global capital drawdown"""
         stats = await self.get_stats()
         
         if stats["locked"]:
             return False, "[ALERT] KILL SWITCH ACTIVE (Locked)"
             
-        if self.check_max_trades and stats["trades"] >= self.max_trades:
-            return False, f"Max Trades Reached ({stats['trades']}/{self.max_trades})"
+        max_daily_loss = self.total_capital * self.max_daily_loss_pct
             
-        if stats["pnl"] <= -self.max_loss_amt:
+        if stats["pnl"] <= -max_daily_loss:
             # Auto-lock if not already locked
-            await self.lock_trading("Max Loss Hit")
-            return False, f"Max Daily Loss Reached ({stats['pnl']})"
+            await self.lock_trading("Max Daily Drawdown Hit")
+            return False, f"Max Daily Drawdown Reached ({stats['pnl']})"
             
         return True, "OK"
+        
+    def calculate_trade_size(self, entry_price: float, stop_loss_price: float, current_pnl: float = 0.0) -> int:
+        """
+        Dynamically calculate the trade size ensuring max hit is between 2% and 5% of total capital.
+        """
+        if entry_price <= 0 or stop_loss_price <= 0 or entry_price == stop_loss_price:
+            return 0
+            
+        active_capital = self.total_capital + current_pnl
+        if active_capital <= 0:
+            return 0
+            
+        max_loss_allowed = active_capital * self.max_risk_per_trade_pct
+        risk_per_share = abs(entry_price - stop_loss_price)
+        
+        if risk_per_share == 0:
+            return 0
+            
+        quantity = int(max_loss_allowed / risk_per_share)
+        return max(0, quantity)
 
     async def record_trade(self, pnl: float):
         """Update stats after a trade closes"""
@@ -75,8 +94,9 @@ class RiskEngine:
         
         # Check Stop Loss immediately
         new_pnl = float(await redis_manager.redis.get(self.KEY_PNL))
-        if new_pnl <= -self.max_loss_amt:
-            await self.lock_trading(f"Loss Limit Hit: {new_pnl}")
+        max_daily_loss = self.total_capital * self.max_daily_loss_pct
+        if new_pnl <= -max_daily_loss:
+            await self.lock_trading(f"Capital Drawdown Limit Hit: {new_pnl}")
 
     async def lock_trading(self, reason: str = ""):
         """Force enable Kill Switch"""

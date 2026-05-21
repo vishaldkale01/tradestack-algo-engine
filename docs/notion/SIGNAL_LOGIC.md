@@ -9,12 +9,10 @@ The **Signal Logic** is the core brain of the system. It combines multi-timefram
 | Indicator | Period | Purpose | Value Source |
 | :--- | :--- | :--- | :--- |
 | **VWAP** | Daily | Intraday Trend Anchor | Tick-by-Tick Cumulative |
-| **ALMA** | 9 | Smoothed Trend Confirmation | `NumPy/SciPy` (Custom) |
-| **EMA** | 9 / 21 | Short-to-Mid Momentum | `pandas_ta` |
-| **RSI** | 14 | Momentum Divergence & Extremes | `pandas_ta` |
-| **ADX** | 14 | Trend Strength Filter (Min 20) | `pandas_ta` |
-| **Z-Score** | 20 | Volatility & Spike Detection | `NumPy/SciPy` |
-| **Supertrend** | 7, 3.0 | Aggressive Reversal Identification | `pandas_ta` |
+| **EMA** | 5, 9, 21 | The Impulse System (5) & Value Area (9/21) | `pandas_ta` |
+| **MACD** | 12, 26, 9 | Histogram slope for Impulse Momentum | `pandas_ta` |
+| **Stochastic**| 14, 3, 3| %K and %D Hooks for Scalping Extremes | `pandas_ta` |
+| **ADX/RSI**| 14 | Trend Strength & Divergences | `pandas_ta` |
 
 ---
 
@@ -26,6 +24,14 @@ Before checking individual 1-min signals, the **TrendAnalyzer** resamples data t
 
 > [!IMPORTANT]
 > **Scoring Impact**: If the 1-min signal aligns with the 5-min bias, it receives a **+2 bonus**. If it's "Counter-Trend", it gets a **-2 penalty**.
+
+---
+
+## ⏰ 3. Strict Midday Time Blocks
+The algorithm specifically isolates executing momentum trades entirely within high-volatility sessions:
+
+-   **Trading Hours**: Only active from `09:15 to 12:00 PM` and `02:00 PM to 03:30 PM`.
+-   **Midday Block**: Signals generated between `12:00 PM` and `14:00 PM` are **instantly rejected** completely ignoring technicals to actively avoid choppy, flat markets.
 
 ---
 

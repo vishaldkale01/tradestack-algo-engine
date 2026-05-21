@@ -8,6 +8,7 @@ from app.services.redis_manager import redis_manager
 from app.services.risk_engine import RiskEngine
 from datetime import datetime, date
 
+from typing import Dict, Optional
 from app.services.trade_lifecycle_manager import ActiveTradeContext 
 from app.models.trade import VirtualTrade, TradeType, TradeStatus, TradeEntry, RiskParams
 
@@ -36,11 +37,16 @@ class UserTrader:
         self.bg_tasks = []
         
         # Managers
-        max_trades = config.get("risk_max_trades", 5)
-        max_loss = config.get("risk_max_loss", 2500.0)
-        check_max_trades = config.get("check_max_trades", True)
+        total_capital = float(config.get("capital", 100000.0))
+        max_risk_pct = float(config.get("risk_per_trade", 0.02))
+        max_loss_pct = float(config.get("max_daily_loss", 0.05))
         
-        self.risk_engine = RiskEngine(user_id, max_trades=max_trades, max_loss_amt=max_loss, check_max_trades=check_max_trades)
+        self.risk_engine = RiskEngine(
+            user_id, 
+            total_capital=total_capital, 
+            max_risk_per_trade_pct=max_risk_pct, 
+            max_daily_loss_pct=max_loss_pct
+        )
         self.analyzer = TrendAnalyzer(user_id)
         self.ai_validator = AIValidator()
         self.active_trade: Optional[ActiveTradeContext] = None
@@ -153,12 +159,26 @@ class UserTrader:
                 
                 # 1. Manage Active Trade (If any)
                 if self.active_trade and candle and instrument_key == self.target_symbol:
-                     # Use candle high/low for accurate trailing
-                     actions = self.active_trade.update(
-                         current_price=ltp, 
-                         high=candle['high'], 
-                         low=candle['low']
-                     )
+                     # Check Momentum Exit first
+                     state = self.analyzer._get_state(instrument_key)
+                     current_candles = state.candles.copy() if state else []
+                     if current_candles and current_candles[-1]['timestamp'] == candle['timestamp']:
+                         current_candles[-1] = candle
+                     else:
+                         current_candles.append(candle)
+                         
+                     is_momentum_exit = self.analyzer.check_momentum_exit(self.active_trade.trade.trade_type, current_candles)
+                     
+                     if is_momentum_exit:
+                         self.logger.mandatory(f"🔥 MOMENTUM EXIT TRIGGERED for {self.active_trade.trade.symbol}!")
+                         actions = {"action": "EXIT_ALL", "reason": "MOMENTUM_REVERSAL", "price": ltp}
+                     else:
+                         # Use candle high/low for accurate trailing ATR stops
+                         actions = self.active_trade.update(
+                             current_price=ltp, 
+                             high=candle['high'], 
+                             low=candle['low']
+                         )
                      
                      if actions:
                         self.logger.info(f"Trade Update ({self.user_id}): {actions}")
@@ -336,9 +356,8 @@ class UserTrader:
         option_type = "CE" if "CALL" in signal['signal'] else "PE"
         
         # Target Delta: 
-        # Strong signal -> 0.6 to 0.7 (Slightly ITM for stability)
-        # Normal signal -> 0.5 (ATM)
-        target_delta = 0.65 if confidence >= 7 else 0.5
+        # Constant 0.65 for Bank Nifty Scalping to maximize spot-delta tracking
+        target_delta = 0.65
         
         strike_key = None
         strike_label = "ATM"

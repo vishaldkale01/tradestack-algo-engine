@@ -63,9 +63,9 @@ class ActiveTradeContext:
             actions["partial_exit"] = 0.5 # 50%
             actions["log"] = "Partial Profit Booked (1.2 ATR Reached)"
             
-        # 3. Trailing Stop (Starts at 2.0 ATR) - Relaxed from 1.5
+        # 3. Trailing Stop (Starts at 1.5 ATR for strict momentum)
         # Soft Trail: Use Candle High/Low logic
-        if mfe >= (2.0 * self.atr):
+        if mfe >= (1.5 * self.atr):
             self.trailing_active = True
             
         if self.trailing_active:

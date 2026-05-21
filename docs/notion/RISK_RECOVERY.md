@@ -9,21 +9,21 @@ The `RiskEngine` acts as a global "Circuit Breaker" before any order is placed.
 
 | Setting | Default Value | Description |
 | :--- | :--- | :--- |
-| **Max Trades** | 5 | Total active trades allowed per session. |
-| **Max Loss** | ₹2500 | Daily loss threshold at which the system stops trading. |
-| **Check Max Trades** | TRUE | If enabled, the system enforces a strict per-user trade limit. |
+| **Max Drawdown** | 5% | Global circuit breaker halting all trades if daily equity drops > 5%. |
+| **Risk Per Trade** | 2% | Size of the capital dynamically risked on a single stop-loss. |
 
 > [!CAUTION]
-> Once the **Max Loss** threshold is reached, the system will set `can_trade = FALSE` for the remainder of the trading day.
+> The system calculates dynamic lot sizing `(Equity * Risk%) / Stop-Loss Distance` to natively equalize total monetary risk irrespective of the underlying option premium.
 
 ---
 
 ## 📉 2. Trade-Level Safety (Trailing SL & Target)
 For every active trade, the `ActiveTradeContext` monitors price ticks for exit triggers.
 
-1.  **ATR-Based Stop Loss**: We use $1.5 \times ATR$ (Average True Range) to determine initial stop-loss.
-2.  **Trailing Mechanism**: As the price moves in our direction, the stop-loss "trails" up or down to lock in profits.
-3.  **Target Exit**: A fixed profit target ($2.0 \times ATR$) is set at entry.
+1.  **Instant Momentum Exit (Impulse)**: The algorithm constantly checks the 5-EMA and MACD slope on every tick. The very millisecond either indicator crosses *against* the active position, a `MARKET` order is placed.
+2.  **ATR-Based Stop Loss**: We use $1.5 \times ATR$ (Average True Range) to establish the initial logical hard stop.
+3.  **Trailing Mechanism**: As the price moves in our direction, the stop-loss "trails" up or down to reliably lock in profits.
+4.  **Target Exit**: A fixed profit target ($2.0 \times ATR$) is securely set at entry.
 
 ---
 
