@@ -95,41 +95,64 @@ def is_shooting_star(candle: Dict[str, Any]) -> bool:
 
 def is_bullish_engulfing(current: Dict[str, Any], previous: Dict[str, Any]) -> bool:
     """
-    Bullish Engulfing:
-    - Previous: RED
-    - Current: GREEN
-    - Current Open <= Previous Close
-    - Current Close >= Previous Open
+    Bullish Engulfing (NCFM Standard):
+    The current GREEN candle must COMPLETELY eclipse the previous RED candle's body.
+    - Previous candle: RED (bearish)
+    - Current candle: GREEN (bullish)
+    - Current Open STRICTLY BELOW Previous Close (gaps below or opens inside)
+    - Current Close STRICTLY ABOVE Previous Open (surpasses the prior body top)
+    Per NCFM TA Workbook: the white candle must 'engulf' the entire body of the prior
+    black candle — equal boundaries do NOT qualify as a true engulfing pattern.
     """
+    # 1. Retrieve candlestick metrics (open, close, body, wick ranges, color) for the previous candle
     prev_m = get_candle_metrics(previous)
+    
+    # 2. Retrieve candlestick metrics (open, close, body, wick ranges, color) for the current candle
     curr_m = get_candle_metrics(current)
 
+    # 3. Check sequence constraints: previous candle must be RED (bearish) and current candle must be GREEN (bullish).
+    # If the previous is green or the current is not green, this is not a valid bullish engulfing setup.
     if prev_m['is_green'] or not curr_m['is_green']:
-        return False
+        return False # Return False immediately to skip further calculations
     
-    # Basic Engulfing Logic
+    # 4. Strict engulfing comparison: the body of the green candle must completely envelop the prior red body.
+    # Current open must be strictly lower than previous close (curr_m['open'] < prev_m['close']).
+    # Current close must be strictly higher than previous open (curr_m['close'] > prev_m['open']).
+    # NCFM guidelines: equal body levels do NOT qualify as true engulfing.
     return (
-        curr_m['open'] <= prev_m['close'] and 
-        curr_m['close'] >= prev_m['open']
+        curr_m['open'] < prev_m['close'] and 
+        curr_m['close'] > prev_m['open']
     )
 
 def is_bearish_engulfing(current: Dict[str, Any], previous: Dict[str, Any]) -> bool:
     """
-    Bearish Engulfing:
-    - Previous: GREEN
-    - Current: RED
-    - Current Open >= Previous Close
-    - Current Close <= Previous Open
+    Bearish Engulfing (NCFM Standard):
+    The current RED candle must COMPLETELY eclipse the previous GREEN candle's body.
+    - Previous candle: GREEN (bullish)
+    - Current candle: RED (bearish)
+    - Current Open STRICTLY ABOVE Previous Close (gaps above or opens inside)
+    - Current Close STRICTLY BELOW Previous Open (surpasses the prior body bottom)
+    Per NCFM TA Workbook: the black candle must 'engulf' the entire body of the prior
+    white candle — equal boundaries do NOT qualify as a true engulfing pattern.
     """
+    # 1. Retrieve candlestick metrics (open, close, body, wick ranges, color) for the previous candle
     prev_m = get_candle_metrics(previous)
+    
+    # 2. Retrieve candlestick metrics (open, close, body, wick ranges, color) for the current candle
     curr_m = get_candle_metrics(current)
 
+    # 3. Check sequence constraints: previous candle must be GREEN (bullish) and current candle must be RED (bearish).
+    # If the previous is red or the current is green, this is not a valid bearish engulfing setup.
     if not prev_m['is_green'] or curr_m['is_green']:
-        return False
+        return False # Return False immediately to skip further calculations
     
+    # 4. Strict engulfing comparison: the body of the red candle must completely envelop the prior green body.
+    # Current open must be strictly higher than previous close (curr_m['open'] > prev_m['close']).
+    # Current close must be strictly lower than previous open (curr_m['close'] < prev_m['open']).
+    # NCFM guidelines: equal body levels do NOT qualify as true engulfing.
     return (
-        curr_m['open'] >= prev_m['close'] and
-        curr_m['close'] <= prev_m['open']
+        curr_m['open'] > prev_m['close'] and
+        curr_m['close'] < prev_m['open']
     )
 
 def is_inside_bar(current: Dict[str, Any], previous: Dict[str, Any]) -> bool:

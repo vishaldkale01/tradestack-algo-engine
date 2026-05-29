@@ -566,20 +566,30 @@ class TrendAnalyzer:
                     elif tf5_trend == "BULLISH": score -= 2
 
         # Strategy 6: Extreme Doji Reversal (Exhaustion signal at tops/bottoms)
-        # Apply RSI Zone Shifts based on 5m trend as per NCFM WB
-        rsi_overbought = 70 if tf5_trend == "BULLISH" else 60
-        rsi_oversold = 40 if tf5_trend == "BULLISH" else 30
+        # NCFM Zone Shift: In bull markets RSI support is 40, resistance is 70.
+        # In bear markets RSI resistance is 60, support is 30.
+        # Neutral markets use conventional 70 / 30 levels.
+        if tf5_trend == "BULLISH":
+            rsi_overbought = 70   # Bull market: extended overbought
+            rsi_oversold = 40     # Bull market: pullback support zone
+        elif tf5_trend == "BEARISH":
+            rsi_overbought = 60   # Bear market: resistance rally zone
+            rsi_oversold = 30     # Bear market: extended oversold
+        else:
+            rsi_overbought = 70   # Neutral: conventional levels
+            rsi_oversold = 30
 
         if signal == "NEUTRAL" and patterns.get('is_doji'):
-            if rsi >= rsi_overbought and current_price > vwap: # Top exhausted
-                 signal = "BUY_PUT"
-                 setup = "DOJI_TOP_REVERSAL"
-                 score += 5
-            elif rsi <= rsi_oversold and current_price < vwap: # Bottom exhausted
-                 signal = "BUY_CALL"
-                 setup = "DOJI_BOTTOM_REVERSAL"
-                 score += 5
-                 
+            if rsi >= rsi_overbought and current_price > vwap:  # Top exhausted
+                signal = "BUY_PUT"
+                setup = "DOJI_TOP_REVERSAL"
+                score += 5
+            elif rsi <= rsi_oversold and current_price < vwap:  # Bottom exhausted
+                signal = "BUY_CALL"
+                setup = "DOJI_BOTTOM_REVERSAL"
+                score += 5
+
+
         # Strategy 7: Double Top / Bottom & Head and Shoulders (M / W formations)
         if signal == "NEUTRAL":
             if (patterns.get('is_double_top') or patterns.get('is_hs_top')) and macdh_slope < 0:
@@ -619,38 +629,115 @@ class TrendAnalyzer:
         if oi_sentiment == "BEARISH" and signal == "BUY_CALL": score -= 2 # Contra OI
         if oi_sentiment == "BULLISH" and signal == "BUY_PUT": score -= 2 # Contra OI
         
-        if rsi > 50 and signal == "BUY_CALL": score += 1
-        if rsi < 50 and signal == "BUY_PUT": score += 1
-        
-        # New Filter: Volume Support
+        # --- NCFM RSI Zone Shift Filter ---
+        # Per NCFM TA Workbook Chapter 9 (RSI Support/Resistance Zone Shifts):
+        # In trending markets, the RSI oscillates in a SHIFTED RANGE, not the standard 30-70.
+        #
+        # BULL MARKET (tf5_trend = BULLISH):
+        #   RSI typically ranges between 40 and 80.
+        #   - Support zone: RSI 35–45  → buying pullbacks here is HIGH CONVICTION (+2 NCFM bonus)
+        #   - Resistance zone: RSI >= 70 → entries here carry overbought risk (-3 penalty)
+        #   - Note: Shorting at RSI 30 in a bull market is explicitly discouraged by NCFM.
+        #
+        # BEAR MARKET (tf5_trend = BEARISH):
+        #   RSI typically ranges between 20 and 60.
+        #   - Resistance zone: RSI 55–65  → shorting rallies here is HIGH CONVICTION (+2 NCFM bonus)
+        #   - Support zone: RSI <= 30 → entries here carry oversold risk (-3 penalty)
+        #   - Note: Buying at RSI 70 in a bear market is explicitly discouraged by NCFM.
+        #
+        # NEUTRAL market: use conventional RSI 50 crossover logic.
+
+        # 1. Fetch volume ratio parameter from the detected candlestick patterns to evaluate if volume supports the move.
+        vol_boost = patterns.get('volume_ratio', 1.0)
+
+        # 2. Check if the 5-minute trend bias is BULLISH (determined by 5m price being above 5m EMA21).
+        if tf5_trend == "BULLISH":
+            # 3. Setup HSL-adapted RSI support range: 35 to 45 is the prime pullback buying zone.
+            rsi_support_low, rsi_support_high = 35, 45
+            # 4. Setup overbought warning threshold: RSI 70+ indicates standard trend exhaustion.
+            rsi_overbought_penalty = 70
+
+            # 5. Evaluate long (BUY_CALL) opportunities in a Bull Market
+            if signal == "BUY_CALL":
+                # 6. Check if 1-minute RSI falls perfectly within the dynamic support zone (35-45).
+                if rsi_support_low <= rsi <= rsi_support_high:
+                    # 7. Apply NCFM Pullback Bonus (+2) for catching a high-conviction dip in a strong uptrend.
+                    score += 2
+                    # 8. Log the bonus event with target details for diagnostics.
+                    self.logger.info(f"[NCFM BONUS] RSI Pullback Zone ({rsi:.1f}) in Bull Market -> +2")
+                # 9. Otherwise, if the RSI is simply above the midline (50), apply standard momentum confirmation (+1).
+                elif rsi > 50:
+                    score += 1
+                
+                # 10. Check for overbought exhaustion: if RSI > 70 and trend is weak (ADX < 45) or volume is low (<= 1.1x).
+                if rsi > rsi_overbought_penalty and (adx < 45 or vol_boost <= 1.1):
+                    # 11. Apply NCFM Overbought Penalty (-3) to prevent chasing tops on weak momentum.
+                    score -= 3
+                    # 12. Log the penalty event for audit trails.
+                    self.logger.info(f"[NCFM PENALTY] RSI Overbought ({rsi:.1f} > {rsi_overbought_penalty}) in Bull Market -> -3")
+
+            # 13. Evaluate short (BUY_PUT) opportunities in a Bull Market
+            elif signal == "BUY_PUT":
+                # 14. Check if we are attempting to short when RSI is extremely low (< 40), near the bull market support floor.
+                if rsi < 40:
+                    # 15. Enforce strong counter-trend penalty (-3) to prevent shorting the support zone of a bull market.
+                    score -= 3
+                    # 16. Log the counter-trend protection block.
+                    self.logger.info(f"[NCFM PENALTY] BUY_PUT near bull market support RSI ({rsi:.1f}) -> -3")
+
+        # 17. Check if the 5-minute trend bias is BEARISH (determined by 5m price being below 5m EMA21).
+        elif tf5_trend == "BEARISH":
+            # 18. Setup HSL-adapted RSI resistance range: 55 to 65 is the prime rally shorting zone.
+            rsi_resistance_low, rsi_resistance_high = 55, 65
+            # 19. Setup oversold warning threshold: RSI 30 or lower indicates standard exhaustion.
+            rsi_oversold_penalty = 30
+
+            # 20. Evaluate short (BUY_PUT) opportunities in a Bear Market
+            if signal == "BUY_PUT":
+                # 21. Check if 1-minute RSI rises perfectly into the dynamic resistance zone (55-65).
+                if rsi_resistance_low <= rsi <= rsi_resistance_high:
+                    # 22. Apply NCFM Rally Shorting Bonus (+2) for catching a high-conviction pullup in a strong bear trend.
+                    score += 2
+                    # 23. Log the bonus event with details.
+                    self.logger.info(f"[NCFM BONUS] RSI Resistance Zone ({rsi:.1f}) in Bear Market -> +2")
+                # 24. Otherwise, if the RSI is simply below the midline (50), apply standard momentum confirmation (+1).
+                elif rsi < 50:
+                    score += 1
+                
+                # 25. Check for oversold exhaustion: if RSI < 30 and trend is weak (ADX < 45) or volume is low (<= 1.1x).
+                if rsi < rsi_oversold_penalty and (adx < 45 or vol_boost <= 1.1):
+                    # 26. Apply NCFM Oversold Penalty (-3) to prevent chasing bottoms on weak momentum.
+                    score -= 3
+                    # 27. Log the penalty event.
+                    self.logger.info(f"[NCFM PENALTY] RSI Oversold ({rsi:.1f} < {rsi_oversold_penalty}) in Bear Market -> -3")
+
+            # 28. Evaluate long (BUY_CALL) opportunities in a Bear Market
+            elif signal == "BUY_CALL":
+                # 29. Check if we are attempting to buy calls when RSI is extremely high (> 60), near the bear market resistance ceiling.
+                if rsi > 60:
+                    # 30. Enforce strong counter-trend penalty (-3) to prevent buying calls near the resistance zone of a bear market.
+                    score -= 3
+                    # 31. Log the counter-trend protection block.
+                    self.logger.info(f"[NCFM PENALTY] BUY_CALL near bear market resistance RSI ({rsi:.1f}) -> -3")
+
+        # 32. Handle neutral markets when no strong EMA21 trend bias exists.
+        else:
+            # 33. Apply standard midline confirmation logic (+1 if price above/below 50 matching signal).
+            if rsi > 50 and signal == "BUY_CALL": score += 1
+            if rsi < 50 and signal == "BUY_PUT": score += 1
+
+        # Volume Support Filter
         if patterns.get('has_volume_support'):
             score += 1
         else:
-            score -= 1 # Penalize if low volume
-            
-        # New Filter: OI Surge Support
+            score -= 1  # Penalize if low volume
+
+        # OI Surge Bonus
         if state.last_oi_surge:
-             time_since_surge = (timestamp - state.last_oi_surge['time']).total_seconds()
-             if time_since_surge < 600: # Surge in last 10 mins
-                  score += 2
-                  print(f"[BONUS] OI Surge detected ({state.last_oi_surge['pct']:.1%}) - boosting confidence")
-            
-        # New Filter: RSI Extremes
-        # Only penalize RSI extremes in WEAK trends (ADX < 45).
-        # In strong trends, RSI can stay extreme for a long time — that's normal momentum.
-        # New Filter: Dynamic RSI Extremes Zone Shift
-        # Stricter for "Perfect" signals as requested by user.
-        # Penalize RSI extremes especially when volume is baseline (<= 1.0x).
-        vol_boost = patterns.get('volume_ratio', 1.0)
-        
-        rsi_overbought_penalty = 70 if tf5_trend == "BULLISH" else 60
-        rsi_oversold_penalty = 40 if tf5_trend == "BULLISH" else 30
-        
-        if adx < 45 or vol_boost <= 1.1:
-            if rsi > rsi_overbought_penalty and signal == "BUY_CALL": 
-                score -= 3 
-            if rsi < rsi_oversold_penalty and signal == "BUY_PUT": 
-                score -= 3
+            time_since_surge = (timestamp - state.last_oi_surge['time']).total_seconds()
+            if time_since_surge < 600:  # Surge in last 10 mins
+                score += 2
+                self.logger.info(f"[BONUS] OI Surge detected ({state.last_oi_surge['pct']:.1%}) → +2")
 
         # --- SciPy Z-Score Filter (Extreme Move Check) ---
         # Purpose: Avoid CHASING sudden spikes (1-2 candle moves).

@@ -98,6 +98,22 @@ class UpstoxWebSocket:
         self.loop = None
         self.is_connected = False
 
+        # Tracks ALL instruments ever subscribed so we can re-subscribe on reconnect
+        self.all_symbols: set = set(self.symbols)
+        # Optional: async callback fired after a successful reconnect
+        # e.g.  ws.on_reconnect_callback = my_async_fn
+        self.on_reconnect_callback = None
+
+        # Reconnect settings
+        self._reconnect_attempts = 0
+        self._max_reconnect_attempts = self.config.get("max_reconnect_attempts", 10)
+        self._reconnect_base_delay = self.config.get("reconnect_base_delay", 2)   # seconds
+        self._reconnect_max_delay = self.config.get("reconnect_max_delay", 60)    # seconds
+        self._reconnecting = False
+        # Optional: token refresh callback — set this to a coroutine that returns a fresh token
+        # e.g.  ws.get_fresh_token = my_async_fn
+        self.get_fresh_token = None
+
     # ----------------------------------------------------------------------
     # Callback: Handle incoming market data
     # ----------------------------------------------------------------------
@@ -136,23 +152,91 @@ class UpstoxWebSocket:
             self.logger.exception("Error processing message")
 
     def on_open(self):
-        """Called when WebSocket connection opens"""
-        self.logger.debug(f"WebSocket Connected for {self.user_id}")
+        """Called when WebSocket connection opens (initial connect OR after reconnect)"""
+        was_reconnect = self._reconnect_attempts > 0
+        if was_reconnect:
+            self.logger.mandatory(f"[WS] ✅ Reconnected for {self.user_id}. Re-subscribing {len(self.all_symbols)} instruments.")
+        else:
+            self.logger.mandatory(f"[WS] ✅ Connected for {self.user_id}.")
         self.is_connected = True
-        
-        # Subscribe to initial instruments
-        if self.symbols:
-            self.subscribe(self.symbols)
+
+        # Re-subscribe to ALL known instruments (initial + any added later)
+        instruments_to_sub = list(self.all_symbols) if self.all_symbols else self.symbols
+        if instruments_to_sub:
+            self.subscribe(instruments_to_sub)
+
+        # Fire reconnect callback so trading_manager can refresh option chain immediately
+        if was_reconnect and self.on_reconnect_callback and self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self.on_reconnect_callback(), loop=self.loop)
+            )
 
     def on_error(self, error):
         """Called when an error occurs"""
         self.logger.error(f"WebSocket error: {error}")
         if "403" in str(error):
             self.logger.mandatory("[HINT] 403 Forbidden often happens after hours or with invalid subscription permissions.")
+        if "401" in str(error):
+            self.logger.mandatory("[HINT] 401 Unauthorized — access token may have expired. Will attempt token refresh on reconnect.")
 
     def on_close(self, close_code, reason):
-        """Called when WebSocket connection closes"""
+        """Called when WebSocket connection closes — triggers auto-reconnect with backoff"""
         self.logger.mandatory(f"WebSocket closed (Code: {close_code}, Reason: {reason})")
+
+        # Mark connection as dead so subscribe() guards work correctly
+        self.is_connected = False
+
+        # Reset initialised flag so next connect() re-fetches a fresh authorized URL
+        # (critical when a 401 was caused by an expired token / stale URL)
+        self._initialized = False
+        self.streamer = None
+
+        # Schedule reconnect on the event loop (non-blocking)
+        if self.loop and self.loop.is_running() and not self._reconnecting:
+            self.loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(self._reconnect(), loop=self.loop)
+            )
+
+    async def _reconnect(self):
+        """Exponential-backoff reconnect loop. Runs on the main event loop."""
+        if self._reconnecting:
+            return
+        self._reconnecting = True
+
+        while self._reconnect_attempts < self._max_reconnect_attempts:
+            self._reconnect_attempts += 1
+            delay = min(
+                self._reconnect_base_delay * (2 ** (self._reconnect_attempts - 1)),
+                self._reconnect_max_delay
+            )
+            self.logger.mandatory(
+                f"[WS] Reconnect attempt {self._reconnect_attempts}/{self._max_reconnect_attempts} "
+                f"in {delay:.0f}s…"
+            )
+            await asyncio.sleep(delay)
+
+            try:
+                # Optionally refresh the access token before reconnecting
+                if self.get_fresh_token is not None:
+                    fresh = await self.get_fresh_token()
+                    if fresh:
+                        self.access_token = fresh.strip().replace("Bearer ", "")
+                        self.logger.mandatory("[WS] Access token refreshed before reconnect.")
+
+                self._initialize_streamer()   # fetches a new authorized_url
+                self.streamer.connect()
+                self.logger.mandatory(f"[WS] Reconnected successfully (attempt {self._reconnect_attempts}).")
+                self._reconnect_attempts = 0  # reset on success
+                break
+            except Exception as e:
+                self.logger.error(f"[WS] Reconnect attempt {self._reconnect_attempts} failed: {e}")
+        else:
+            self.logger.mandatory(
+                f"[WS] Gave up after {self._max_reconnect_attempts} reconnect attempts. "
+                f"Manual restart required."
+            )
+
+        self._reconnecting = False
 
     # ----------------------------------------------------------------------
     # Initialize streamer (replaces load_proto + get_market_feed_url)
@@ -207,7 +291,7 @@ class UpstoxWebSocket:
             
             # Connect to WebSocket
             # Note: streamer.connect() is usually blocking or threaded in some SDKs.
-            # Upstox V3 Python SDK streamer is threaded. 
+            # Upstox V3 Python SDK streamer is threaded.
             # We keep the main loop alive here.
             self.streamer.connect()
             
@@ -219,6 +303,11 @@ class UpstoxWebSocket:
             self.logger.exception("Upstox API Exception")
         except Exception as e:
             self.logger.exception("WebSocket connection error")
+
+    def update_token(self, new_token: str):
+        """Call this externally when you have a fresh Upstox access token."""
+        self.access_token = new_token.strip().replace("Bearer ", "")
+        self.logger.mandatory("[WS] Access token updated externally.")
 
     # ----------------------------------------------------------------------
     # Stop WebSocket Connection
@@ -246,6 +335,8 @@ class UpstoxWebSocket:
             return
 
         if instruments:
+            # Track all instruments for re-subscription after reconnect
+            self.all_symbols.update(instruments)
             try:
                 self.streamer.subscribe(instruments, mode)
                 self.logger.info(f"[WS] Subscribed to {len(instruments)} instruments: {instruments[:3]}...")

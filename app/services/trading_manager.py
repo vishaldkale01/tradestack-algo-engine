@@ -221,26 +221,48 @@ class UserTrader:
                             )
                             
                             # Calculate PnL using ACTUAL OPTION PRICE
-                            # Find the LTP for the active trade's symbol
-                            # We search in strike_metadata map
+                            # Priority 1: Fetch live LTP from REST API (ground truth at exit moment)
                             exit_option_price = 0.0
-                            for label, meta in self.strike_metadata.items():
-                                if meta.get('instrument_key') == self.active_trade.trade.symbol:
-                                    exit_option_price = meta.get('ltp', 0)
-                                    break
-                            
-                            # Fallback if not in metadata (e.g. if we just unsubscribed or it's missing)
+                            try:
+                                exit_option_price = await self.market_data_service.get_market_status(
+                                    self.active_trade.trade.symbol
+                                )
+                                if exit_option_price > 0:
+                                    self.logger.info(f"[EXIT] Live LTP fetched for {self.active_trade.trade.symbol}: {exit_option_price}")
+                            except Exception as ltp_ex:
+                                self.logger.warning(f"[EXIT] Live LTP fetch failed: {ltp_ex}. Falling back to cache.")
+
+                            # Priority 2: Cached LTP from WebSocket strike_metadata
                             if exit_option_price == 0:
-                                exit_option_price = float(price) # This is a LAST RESORT and might still be index if logic is flawed
-                                # But actually 'price' from actions for SL/Target is INDEX price.
-                                # Let's be more robust: if exit_option_price is 0, we use entry price as fallback to avoid millions in PnL
-                                if exit_option_price > 10000: # Clearly index price
-                                    exit_option_price = self.active_trade.entry_price 
-                                    self.logger.warning(f"Option LTP not found for {self.active_trade.trade.symbol}. Using entry price as fallback for PnL.")
+                                for label, meta in self.strike_metadata.items():
+                                    if meta.get('instrument_key') == self.active_trade.trade.symbol:
+                                        exit_option_price = meta.get('ltp', 0)
+                                        if exit_option_price > 0:
+                                            self.logger.warning(f"[EXIT] Using cached LTP for {self.active_trade.trade.symbol}: {exit_option_price} (may be stale)")
+                                        break
+
+                            # Priority 3: Use entry price as last resort (0 PnL is better than wrong PnL)
+                            if exit_option_price == 0 or exit_option_price > 10000:
+                                self.logger.warning(f"[EXIT] Could not get valid option LTP for {self.active_trade.trade.symbol}. Using entry price — PnL will be 0.")
+                                exit_option_price = self.active_trade.entry_price
 
                             entry = self.active_trade.entry_price
                             # For Long CALL or Long PUT, PnL = (Exit - Entry) * Qty
                             pnl_amt = float((exit_option_price - entry) * self.active_trade.trade.quantity)
+
+                            # Sanity check: STOP_LOSS on PUT/CALL means the market moved against us
+                            # so the option MUST have lost value → PnL should be <= 0
+                            trade_type = self.active_trade.trade.trade_type.name  # "CALL" or "PUT"
+                            if reason == "STOP_LOSS" and pnl_amt > 0:
+                                self.logger.warning(
+                                    f"[EXIT] ⚠️ Sanity check FAILED: STOP_LOSS exit on {trade_type} shows PROFIT "
+                                    f"(entry={entry}, exit={exit_option_price}, pnl={pnl_amt:.2f}). "
+                                    f"Exit price is likely stale. Forcing PnL to use entry price (0 loss recorded)."
+                                )
+                                # Stale price detected — record 0 to avoid corrupting daily PnL stats
+                                # (better to be conservative than show phantom profits)
+                                exit_option_price = self.active_trade.entry_price
+                                pnl_amt = 0.0
                             
                             await self.risk_engine.record_trade(pnl_amt)
                             
@@ -412,7 +434,20 @@ class UserTrader:
 
         # 2. Place Broker Order
         lots = self.config.get("lots", 1)
-        qty = int(lots * self.lot_size)
+
+        # Validate: fractional lots produce sub-lot quantities (e.g. 0.5 × 30 = 15)
+        # Always round UP to the nearest full lot so we never trade a broken lot.
+        raw_qty = lots * self.lot_size
+        full_lots = max(1, round(raw_qty / self.lot_size))  # minimum 1 lot
+        qty = int(full_lots * self.lot_size)
+
+        if qty != int(raw_qty):
+            self.logger.warning(
+                f"[ORDER] 'lots' config value ({lots}) produced {int(raw_qty)} qty "
+                f"(not a full lot of {self.lot_size}). Rounded to {full_lots} lot(s) → qty={qty}."
+            )
+
+        self.logger.mandatory(f"[ORDER] Quantity={qty} ({full_lots} lot × {self.lot_size} qty/lot) for {self.target_symbol}")
         txn_type = "BUY"
 
         self.logger.mandatory(f"SIGNAL: {signal['signal']} | IndexPrice: {signal['entry_price']:.2f} | Strike: {strike_key} ({strike_label}) | Score: {confidence}")
@@ -559,7 +594,26 @@ class UserTrader:
                     print(f"[DEBUG] Chain found but no strikes near {market_status}. Available: {', '.join(avail)}...")
                 
                 # Update local strike map
+                old_metadata = self.strike_metadata.copy()
                 self.strike_metadata = metadata.get('strikes', {})
+                
+                # Preserve active trade's symbol in metadata so we don't lose its LTP updates
+                if self.active_trade and self.active_trade.trade.label:
+                    active_label = self.active_trade.trade.label
+                    active_key = self.active_trade.trade.symbol
+                    if active_label not in self.strike_metadata:
+                        self.logger.info(f"Preserving active trade strike {active_label} in metadata")
+                        if active_label in old_metadata:
+                            self.strike_metadata[active_label] = old_metadata[active_label]
+                        else:
+                            self.strike_metadata[active_label] = {
+                                "instrument_key": active_key,
+                                "ltp": self.active_trade.trade.entry.price or 0,
+                                "type": self.active_trade.trade.trade_type.name
+                            }
+                        if active_key not in sub_keys:
+                            sub_keys.append(active_key)
+
                 for skey, sval in self.strike_metadata.items():
                     self.strike_map[skey] = sval['instrument_key']
                 
@@ -640,13 +694,21 @@ class UserTrader:
             self.config,
             on_data_callback=self.on_market_data
         )
+        # After a reconnect, immediately refresh option chain + re-subscribe
+        # instead of waiting up to 5 minutes for the next loop cycle
+        self.ws_client.on_reconnect_callback = self._refresh_option_chain_eagerly
         
         # 0.5 CRASH RECOVERY: Resume Open Trades
         try:
             db = await get_database()
-            open_trade_data = await db.trades.find_one({"user_id": self.user_id, "status": TradeStatus.OPEN})
+            today_start = datetime.combine(datetime.today(), datetime.min.time())
+            open_trade_data = await db.trades.find_one({
+                "user_id": self.user_id, 
+                "status": {"$nin": [TradeStatus.CLOSED, TradeStatus.REJECTED, TradeStatus.CANCELLED, TradeStatus.ERROR]},
+                "created_at": {"$gte": today_start}
+            }, sort=[("created_at", -1)])
             if open_trade_data:
-                self.logger.mandatory(f"CRASH RECOVERY: Found OPEN trade for {self.user_id}. Restoring context...")
+                self.logger.mandatory(f"CRASH RECOVERY: Found active trade for {self.user_id}. Restoring context...")
                 
                 # Reconstruct Trade object from DB dictionary
                 # Using model_validate allows us to pass a raw dict and get a validated BaseModel back
@@ -658,7 +720,8 @@ class UserTrader:
                     atr=recovered_trade.risk_params.initial_sl if recovered_trade.risk_params.initial_sl else 100, # Fallback ATR if not stored
                     sl=recovered_trade.risk_params.trailing_sl,
                     target=recovered_trade.risk_params.target,
-                    entry_order_id=recovered_trade.entry.order_id
+                    entry_order_id=recovered_trade.entry.order_id,
+                    target_action=self.config.get("TARGET_ACTION", "TRAIL")
                 )
                 
                 # Make sure the instrument key is populated in the strike map if missing

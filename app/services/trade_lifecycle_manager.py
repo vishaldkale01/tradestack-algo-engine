@@ -3,11 +3,12 @@ from typing import Dict, Tuple, Optional
 from app.models.trade import VirtualTrade, TradeStatus, TradeType
 
 class ActiveTradeContext:
-    def __init__(self, trade: VirtualTrade, atr: float, sl: float, target: float, entry_order_id: str = None):
+    def __init__(self, trade: VirtualTrade, atr: float, sl: float, target: float, entry_order_id: str = None, target_action: str = "TRAIL"):
         self.trade = trade
         self.atr = atr
         self.current_sl = sl
         self.target = target
+        self.target_action = target_action
         
         # Order Tracking
         self.entry_order_id = entry_order_id
@@ -19,6 +20,7 @@ class ActiveTradeContext:
         self.is_partial_booked = False
         self.be_moved = False
         self.trailing_active = False
+        self.target_reached = False
         
         # For trailing logic
         self.entry_price = trade.entry.price or 0.0 # This is OPTION entry price
@@ -29,14 +31,32 @@ class ActiveTradeContext:
         Update trade state per tick/candle.
         Returns Dict of actions e.g. {"action": "UPDATE_SL", "price": ...} or {"action": "EXIT", ...}
         """
+        actions = {}
         
+        # Check if target is reached
+        if not self.target_reached and self.target and self.target > 0:
+            if self.trade.trade_type == TradeType.CALL and current_price >= self.target:
+                if self.target_action == "HARD_EXIT":
+                    return {"action": "EXIT_ALL", "reason": "TARGET_HIT", "price": current_price}
+                else:
+                    self.target_reached = True
+                    actions["log"] = "Target Reached. Tightening Trailing Stop."
+            elif self.trade.trade_type == TradeType.PUT and current_price <= self.target:
+                if self.target_action == "HARD_EXIT":
+                    return {"action": "EXIT_ALL", "reason": "TARGET_HIT", "price": current_price}
+                else:
+                    self.target_reached = True
+                    actions["log"] = "Target Reached. Tightening Trailing Stop."
+
         # 0. Check Hit SL
         if self.trade.trade_type == TradeType.CALL:
             if current_price <= self.current_sl:
-                return {"action": "EXIT_ALL", "reason": "STOP_LOSS", "price": self.current_sl}
+                reason = "TARGET_TRAIL_HIT" if self.target_reached else "STOP_LOSS"
+                return {"action": "EXIT_ALL", "reason": reason, "price": self.current_sl}
         else:
             if current_price >= self.current_sl:
-                 return {"action": "EXIT_ALL", "reason": "STOP_LOSS", "price": self.current_sl}
+                 reason = "TARGET_TRAIL_HIT" if self.target_reached else "STOP_LOSS"
+                 return {"action": "EXIT_ALL", "reason": reason, "price": self.current_sl}
                  
         # Calculate MFE (Points in favor) using INDEX price
         if self.trade.trade_type == TradeType.CALL:
@@ -46,8 +66,6 @@ class ActiveTradeContext:
             
         if mfe > self.highest_mfe:
             self.highest_mfe = mfe
-            
-        actions = {}
         
         # 1. Break-Even Logic (At 1.5 ATR) - Relaxed from 1.0
         # Move SL to Entry if not already moved
@@ -74,14 +92,17 @@ class ActiveTradeContext:
             # Vol-Trail (ATR Based) - More robust than just Candle H/L
             atr_buffer = 1.5 * self.atr
             
+            # If target reached, we tighten the buffer to secure profits
+            if self.target_reached:
+                atr_buffer = 0.5 * self.atr
+            
             if self.trade.trade_type == TradeType.CALL:
                 # Trail using price minus ATR buffer
                 vol_trail_sl = current_price - atr_buffer
-                # Also consider candle low for aggressive trail (with 10 pt safety buffer)
-                new_sl = max(self.current_sl, vol_trail_sl, low - 10)
+                new_sl = max(self.current_sl, vol_trail_sl)
             else: # PUT
                 vol_trail_sl = current_price + atr_buffer
-                new_sl = min(self.current_sl, vol_trail_sl, high + 10)
+                new_sl = min(self.current_sl, vol_trail_sl)
             
             if new_sl != self.current_sl:
                 self.current_sl = new_sl
