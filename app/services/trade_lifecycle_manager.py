@@ -51,12 +51,26 @@ class ActiveTradeContext:
         # 0. Check Hit SL
         if self.trade.trade_type == TradeType.CALL:
             if current_price <= self.current_sl:
-                reason = "TARGET_TRAIL_HIT" if self.target_reached else "STOP_LOSS"
+                if self.target_reached:
+                    reason = "TARGET_TRAIL_HIT"
+                elif self.trailing_active and self.current_sl != self.index_entry_price:
+                    reason = "TRAILING_STOP_LOSS"
+                elif self.be_moved:
+                    reason = "BREAK_EVEN"
+                else:
+                    reason = "STOP_LOSS"
                 return {"action": "EXIT_ALL", "reason": reason, "price": self.current_sl}
         else:
             if current_price >= self.current_sl:
-                 reason = "TARGET_TRAIL_HIT" if self.target_reached else "STOP_LOSS"
-                 return {"action": "EXIT_ALL", "reason": reason, "price": self.current_sl}
+                if self.target_reached:
+                    reason = "TARGET_TRAIL_HIT"
+                elif self.trailing_active and self.current_sl != self.index_entry_price:
+                    reason = "TRAILING_STOP_LOSS"
+                elif self.be_moved:
+                    reason = "BREAK_EVEN"
+                else:
+                    reason = "STOP_LOSS"
+                return {"action": "EXIT_ALL", "reason": reason, "price": self.current_sl}
                  
         # Calculate MFE (Points in favor) using INDEX price
         if self.trade.trade_type == TradeType.CALL:

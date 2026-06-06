@@ -6,7 +6,7 @@ from app.services.market_data_service import MarketDataService
 from app.database import get_database
 from app.services.redis_manager import redis_manager
 from app.services.risk_engine import RiskEngine
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 
 from typing import Dict, Optional
 from app.services.trade_lifecycle_manager import ActiveTradeContext 
@@ -53,9 +53,15 @@ class UserTrader:
         self.strike_metadata: Dict[str, dict] = {} # Full metadata for selection
         self.strike_map: Dict[str, str] = {} # "45000_CE" -> "NSE_FO|BANKNIFTY..."
         self._signal_lock = asyncio.Lock() # Lock to prevent duplicate orders from rapid ticks
+        self._market_data_lock = asyncio.Lock() # Lock to serialize tick processing
         # Target Index (Default to Bank Nifty if not in config)
         self.target_symbol = self.config.get("target_symbol", "NSE_INDEX|Nifty Bank")
         self.last_spot_price = 0.0 # Used for Distance-Based Polling
+
+        # SL Cooldown: After a stop-loss, block new entries for N minutes to prevent
+        # immediate re-entry into the same market conditions that caused the loss.
+        self.last_sl_time: Optional[datetime] = None
+        self.sl_cooldown_minutes: int = int(self.config.get("sl_cooldown_minutes", 5))
         
         # Dynamic Lot Size
         if "Bank" in self.target_symbol:
@@ -72,6 +78,11 @@ class UserTrader:
 
     async def on_market_data(self, message):
         """Callback from WebSocket"""
+        async with self._market_data_lock:
+            await self._on_market_data_internal(message)
+
+    async def _on_market_data_internal(self, message):
+        """Internal callback to handle market data sequentially"""
         try:
             feeds = message.get("feeds", {})
             for instrument_key, feed in feeds.items():
@@ -189,7 +200,10 @@ class UserTrader:
                             
                         if "partial_exit" in actions:
                             # Execute Partial Exit Order
-                            partial_qty = int(self.active_trade.trade.quantity * actions["partial_exit"])
+                            raw_partial_qty = self.active_trade.trade.quantity * actions["partial_exit"]
+                            partial_lots = round(raw_partial_qty / self.lot_size)
+                            partial_qty = int(partial_lots * self.lot_size)
+                            
                             if partial_qty > 0:
                                 self.logger.mandatory(f"Triggering PARTIAL EXIT for {partial_qty} lots.")
                                 exit_resp = await self.execution_service.place_order(
@@ -206,6 +220,11 @@ class UserTrader:
                                 # Optional: Calculate partial PnL and save a trade record for the partial exit, 
                                 # but for now we just reduce the quantity of the active trade so the final exit is smaller.
                                 self.logger.info(f"Partial Exit placed. Remaining quantity: {self.active_trade.trade.quantity}")
+                            else:
+                                self.logger.warning(
+                                    f"Partial exit calculated quantity ({raw_partial_qty:.1f}) is less than "
+                                    f"a single lot of {self.lot_size} (or rounds to 0). Skipping partial exit."
+                                )
                             
                         if actions.get("action") == "EXIT_ALL":
                             reason = actions.get("reason")
@@ -252,7 +271,8 @@ class UserTrader:
 
                             # Sanity check: STOP_LOSS on PUT/CALL means the market moved against us
                             # so the option MUST have lost value → PnL should be <= 0
-                            trade_type = self.active_trade.trade.trade_type.name  # "CALL" or "PUT"
+                            trade_type = self.active_trade.trade.trade_type
+                            trade_type = trade_type.name if hasattr(trade_type, "name") else str(trade_type)
                             if reason == "STOP_LOSS" and pnl_amt > 0:
                                 self.logger.warning(
                                     f"[EXIT] ⚠️ Sanity check FAILED: STOP_LOSS exit on {trade_type} shows PROFIT "
@@ -282,7 +302,16 @@ class UserTrader:
                             )
                             
                             self.logger.mandatory(f"EXIT Trade CLOSED ({reason}) PnL: {pnl_amt} | OrderID: {exit_resp.get('data', {}).get('order_id')}")
-                            
+
+                            # Start SL cooldown timer to prevent immediate re-entry
+                            if reason == "STOP_LOSS":
+                                self.last_sl_time = datetime.now()
+                                cooldown_end = self.last_sl_time + timedelta(minutes=self.sl_cooldown_minutes)
+                                self.logger.mandatory(
+                                    f"🕐 SL Cooldown STARTED — no new entries for {self.sl_cooldown_minutes} min "
+                                    f"(until {cooldown_end.strftime('%H:%M:%S')})"
+                                )
+
                             self.active_trade = None
                      
                      continue
@@ -322,7 +351,18 @@ class UserTrader:
         """Callback when trend_analyzer finds a setup"""
         async with self._signal_lock:
             if self.active_trade: return
-        
+
+        # SL Cooldown Check: block re-entry for sl_cooldown_minutes after any stop-loss
+        if self.last_sl_time is not None:
+            elapsed_min = (datetime.now() - self.last_sl_time).total_seconds() / 60
+            if elapsed_min < self.sl_cooldown_minutes:
+                remaining = self.sl_cooldown_minutes - elapsed_min
+                self.logger.mandatory(
+                    f"🚫 Signal REJECTED (SL Cooldown): {signal['signal']} | "
+                    f"{remaining:.1f} min remaining | Setup: {signal.get('setup', '?')}"
+                )
+                return
+
         # Risk Check
         can_trade, reason = await self.risk_engine.can_trade()
         if not can_trade:
@@ -606,10 +646,11 @@ class UserTrader:
                         if active_label in old_metadata:
                             self.strike_metadata[active_label] = old_metadata[active_label]
                         else:
+                            trade_type = self.active_trade.trade.trade_type
                             self.strike_metadata[active_label] = {
                                 "instrument_key": active_key,
                                 "ltp": self.active_trade.trade.entry.price or 0,
-                                "type": self.active_trade.trade.trade_type.name
+                                "type": trade_type.name if hasattr(trade_type, "name") else str(trade_type)
                             }
                         if active_key not in sub_keys:
                             sub_keys.append(active_key)

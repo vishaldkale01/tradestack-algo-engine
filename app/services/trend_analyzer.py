@@ -317,12 +317,17 @@ class TrendAnalyzer:
 
         # Bollinger Bands
         bb_df = df.ta.bbands(length=20, std=2)
+        upper_bb = 0.0
         if bb_df is not None and not bb_df.empty:
             bb_bw_col = [c for c in bb_df.columns if 'BBB_' in c]
             if bb_bw_col:
                 df['bb_width'] = bb_df[bb_bw_col[0]]
             else:
                 df['bb_width'] = 100
+            
+            bbu_col = [c for c in bb_df.columns if 'BBU_' in c]
+            if bbu_col:
+                upper_bb = float(bb_df[bbu_col[0]].iloc[-1])
         else:
             df['bb_width'] = 100
 
@@ -422,8 +427,8 @@ class TrendAnalyzer:
 
         # Strategy 1: Trend Pullback / Continuation / Momentum Reversal
         # Pre-req: ADX >= 20 (Trend exists)
-        if adx < 20:
-            rejection_reason = f"No Trend (ADX={adx:.1f} < 20)"
+        if adx < 25:
+            rejection_reason = f"No Trend (ADX={adx:.1f} < 25, trend-following strategies require 25+)"
         else:
             # Specific rejection tests
             if current_price <= vwap:
@@ -514,8 +519,8 @@ class TrendAnalyzer:
             prev_candle = candles[-2]
             mother_candle = candles[-3]
             
-            # Requires volume spike OR a completely established trend
-            valid_momentum = patterns.get('has_volume_support') or adx > 25
+            # Requires volume spike AND a completely established trend
+            valid_momentum = patterns.get('has_volume_support') and adx > 20
             
             # Check if previous was inside bar
             if prev_candle['high'] < mother_candle['high'] and prev_candle['low'] > mother_candle['low']:
@@ -538,8 +543,8 @@ class TrendAnalyzer:
         # Strategy 5: Compression Breakout
         # Breaking out of a tight range with strong momentum (Bollinger Band Squeeze)
         if len(candles) >= 6 and signal == "NEUTRAL" and adx >= 20: # Require baseline trend
-            # Requires volume spike OR a completely established trend
-            valid_momentum = patterns.get('has_volume_support') or adx > 25
+            # Requires volume spike AND a completely established trend
+            valid_momentum = patterns.get('has_volume_support') and adx > 20
             
             # Bollinger Band Squeeze Check
             bb_widths = df['bb_width'].tail(10).values
@@ -591,15 +596,24 @@ class TrendAnalyzer:
 
 
         # Strategy 7: Double Top / Bottom & Head and Shoulders (M / W formations)
+        # Requires ADX >= 25: these patterns are only reliable in a confirmed trending market.
+        # In choppy/ranging conditions (ADX < 25) they produce frequent false breakouts.
         if signal == "NEUTRAL":
             if (patterns.get('is_double_top') or patterns.get('is_hs_top')) and macdh_slope < 0:
-                 signal = "BUY_PUT"
-                 setup = "HS_TOP" if patterns.get('is_hs_top') else "DOUBLE_TOP"
-                 score += 5
+                 if adx >= 25:
+                      signal = "BUY_PUT"
+                      setup = "HS_TOP" if patterns.get('is_hs_top') else "DOUBLE_TOP"
+                      score += 5
             elif (patterns.get('is_double_bottom') or patterns.get('is_hs_bottom')) and macdh_slope > 0:
-                 signal = "BUY_CALL"
-                 setup = "HS_BOTTOM" if patterns.get('is_hs_bottom') else "DOUBLE_BOTTOM"
-                 score += 5
+                 if patterns.get('is_hs_bottom'):
+                      if adx >= 25:
+                           signal = "BUY_CALL"
+                           setup = "HS_BOTTOM"
+                           score += 5
+                 elif patterns.get('is_double_bottom') and adx >= 20:
+                      signal = "BUY_CALL"
+                      setup = "DOUBLE_BOTTOM"
+                      score += 5
 
         # Hard 5m Trend Filter (Rejects setup if contrary to larger momentum)
         if signal == "BUY_CALL" and tf5_trend == "BEARISH":
@@ -669,12 +683,16 @@ class TrendAnalyzer:
                 elif rsi > 50:
                     score += 1
                 
-                # 10. Check for overbought exhaustion: if RSI > 70 and trend is weak (ADX < 45) or volume is low (<= 1.1x).
-                if rsi > rsi_overbought_penalty and (adx < 45 or vol_boost <= 1.1):
+                # 10. Check for overbought exhaustion: if RSI > 70, apply overbought penalty strictly to prevent chasing tops.
+                if rsi > rsi_overbought_penalty:
                     # 11. Apply NCFM Overbought Penalty (-3) to prevent chasing tops on weak momentum.
                     score -= 3
                     # 12. Log the penalty event for audit trails.
                     self.logger.info(f"[NCFM PENALTY] RSI Overbought ({rsi:.1f} > {rsi_overbought_penalty}) in Bull Market -> -3")
+                elif rsi > 67 and zscore > 1.5 and adx < 35:
+                    # 11b. Apply Combined RSI Penalty (-2) for high-risk momentum spikes
+                    score -= 2
+                    self.logger.info(f"[RSI PENALTY] RSI Combined Penalty ({rsi:.1f} > 67 + Z-Score={zscore:.2f} + ADX={adx:.1f}) -> -2")
 
             # 13. Evaluate short (BUY_PUT) opportunities in a Bull Market
             elif signal == "BUY_PUT":
@@ -704,8 +722,8 @@ class TrendAnalyzer:
                 elif rsi < 50:
                     score += 1
                 
-                # 25. Check for oversold exhaustion: if RSI < 30 and trend is weak (ADX < 45) or volume is low (<= 1.1x).
-                if rsi < rsi_oversold_penalty and (adx < 45 or vol_boost <= 1.1):
+                # 25. Check for oversold exhaustion: if RSI < 30, apply oversold penalty strictly to prevent chasing bottoms.
+                if rsi < rsi_oversold_penalty:
                     # 26. Apply NCFM Oversold Penalty (-3) to prevent chasing bottoms on weak momentum.
                     score -= 3
                     # 27. Log the penalty event.
@@ -746,7 +764,47 @@ class TrendAnalyzer:
         recent_z = df['zscore20'].dropna().tail(5).values
         z_sustained = (len(recent_z) >= 3) and (np.sum(np.abs(recent_z) > 2.0) >= 3)
 
-        if zscore > 2.0 and signal == "BUY_CALL":
+        # --- HARD BLOCK: Extreme Z-Score in a Weak Trend ---
+        # Root cause: Morning SL hits were caused by entering BUY_PUT trades when RSI=25 and
+        # Z-Score=-3.0 (extreme oversold) — a classic mean reversion bounce, not continuation.
+        # When Z-Score is extreme AND the trend is weak (ADX < 25) AND it's not a sustained
+        # trending move, the market is statistically likely to snap back — hard reject the signal.
+        if zscore < -2.5 and signal == "BUY_PUT" and adx < 25 and not z_sustained:
+            rejection_reason = (
+                f"HARD BLOCK: Z-Score Extreme ({zscore:.2f}) + Weak Trend (ADX={adx:.1f} < 25) — "
+                f"market is deeply oversold, counter-trend entry risk"
+            )
+            self.logger.mandatory(f"[Z-BLOCK] BUY_PUT rejected: {rejection_reason}")
+            signal = "NEUTRAL"
+        elif zscore > 2.5 and signal == "BUY_CALL" and adx < 25 and not z_sustained:
+            rejection_reason = (
+                f"HARD BLOCK: Z-Score Extreme ({zscore:.2f}) + Weak Trend (ADX={adx:.1f} < 25) — "
+                f"market is deeply overbought, counter-trend entry risk"
+            )
+            self.logger.mandatory(f"[Z-BLOCK] BUY_CALL rejected: {rejection_reason}")
+            signal = "NEUTRAL"
+
+        # --- MODERATE Z-SCORE BLOCK ---
+        if signal == "BUY_CALL" and zscore > 1.5 and adx < 35 and not z_sustained:
+            rejection_reason = (
+                f"Moderate Z-Score Block: Z-Score={zscore:.2f} > 1.5 and ADX={adx:.1f} < 35"
+            )
+            self.logger.mandatory(f"[Z-BLOCK] BUY_CALL rejected: {rejection_reason}")
+            signal = "NEUTRAL"
+
+        # --- EXHAUSTION / CHASE FILTER ---
+        if signal == "BUY_CALL":
+            body = last_candle['close'] - last_candle['open']
+            if current_price > upper_bb and zscore > 1.5 and body > (1.5 * atr):
+                rejection_reason = (
+                    f"Exhaustion Filter: Price={current_price:.2f} > UpperBB={upper_bb:.2f}, "
+                    f"Z-Score={zscore:.2f} > 1.5, Body={body:.2f} > 1.5*ATR={1.5*atr:.2f}"
+                )
+                self.logger.mandatory(f"[EXHAUSTION-BLOCK] BUY_CALL rejected: {rejection_reason}")
+                signal = "NEUTRAL"
+
+        # Soft Penalty: moderate Z-Score extremes in stronger trends still get penalized
+        if signal != "NEUTRAL" and zscore > 2.0 and signal == "BUY_CALL":
             if z_sustained and adx >= 25:
                 penalty = 1  # Sustained uptrend — barely penalize
             elif adx >= 40:
@@ -756,7 +814,7 @@ class TrendAnalyzer:
             score -= penalty
             self.logger.mandatory(f"Z-Score {zscore:.2f} high for BUY_CALL. Penalty: {penalty} (sustained={z_sustained})")
 
-        if zscore < -2.0 and signal == "BUY_PUT":
+        if signal != "NEUTRAL" and zscore < -2.0 and signal == "BUY_PUT":
             if z_sustained and adx >= 25:
                 penalty = 1  # Sustained downtrend — barely penalize
             elif adx >= 40:
