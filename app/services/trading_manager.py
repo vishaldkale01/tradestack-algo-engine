@@ -17,6 +17,11 @@ from app.services.audit_logger import AuditLogger
 from app.services.ai_validator import AIValidator
 from app.utils.logger import CustomLogger
 
+# Late-day protection constants (IST timezone)
+NO_NEW_ENTRY_AFTER = "15:15"
+FORCE_EXIT_ALL_AT = "15:20"
+EOD_AUDIT_AT = "15:30"
+
 class UserTrader:
     def __init__(self, user_id: str, access_token: str, config: dict):
 
@@ -47,7 +52,7 @@ class UserTrader:
             max_risk_per_trade_pct=max_risk_pct, 
             max_daily_loss_pct=max_loss_pct
         )
-        self.analyzer = TrendAnalyzer(user_id)
+        self.analyzer = TrendAnalyzer(user_id, config)
         self.ai_validator = AIValidator()
         self.active_trade: Optional[ActiveTradeContext] = None
         self.strike_metadata: Dict[str, dict] = {} # Full metadata for selection
@@ -58,10 +63,13 @@ class UserTrader:
         self.target_symbol = self.config.get("target_symbol", "NSE_INDEX|Nifty Bank")
         self.last_spot_price = 0.0 # Used for Distance-Based Polling
 
-        # SL Cooldown: After a stop-loss, block new entries for N minutes to prevent
-        # immediate re-entry into the same market conditions that caused the loss.
+        # SL Cooldown: After a stop-loss, block new entries for N minutes.
+        # Phase 6 (ENABLE_DYNAMIC_COOLDOWN): escalates automatically based on
+        # consecutive losses: 0 losses → 1 min, 1 loss → 3 min, 2+ losses → 5 min.
+        # Falls back to fixed sl_cooldown_minutes when the flag is disabled.
         self.last_sl_time: Optional[datetime] = None
         self.sl_cooldown_minutes: int = int(self.config.get("sl_cooldown_minutes", 5))
+        self.consecutive_losses: int = 0  # Phase 6 loss counter
         
         # Dynamic Lot Size
         if "Bank" in self.target_symbol:
@@ -125,7 +133,38 @@ class UserTrader:
                     for label, meta in self.strike_metadata.items():
                         if meta.get('instrument_key') == instrument_key:
                             meta['ltp'] = ltp
-                            # self.logger.debug(f"Updated Live Price for {label}: {ltp}")
+                            meta['last_update_time'] = datetime.now()
+                            
+                            # Extract Market Depth if available (from full feed or option chain)
+                            market_ff = ff.get('marketFF', {})
+                            market_level = market_ff.get('marketLevel', {})
+                            quotes = market_level.get('bidAskQuote', [])
+                            if not quotes and oc:
+                                oc_quote = oc.get('bidAskQuote')
+                                if oc_quote:
+                                    quotes = [oc_quote] if isinstance(oc_quote, dict) else oc_quote
+                            
+                            if quotes:
+                                depth_list = []
+                                for q in quotes:
+                                    if isinstance(q, dict):
+                                        bp = float(q.get('bp') or q.get('bidPrice') or q.get('bid_price') or q.get('bidP') or q.get('price') or 0.0)
+                                        bq = int(q.get('bq') or q.get('bidQ') or q.get('bidQuantity') or q.get('bid_qty') or q.get('quantity') or 0)
+                                        ap = float(q.get('ap') or q.get('askPrice') or q.get('ask_price') or q.get('askP') or q.get('price') or 0.0)
+                                        aq = int(q.get('aq') or q.get('askQ') or q.get('askQuantity') or q.get('ask_qty') or q.get('quantity') or 0)
+                                    else:
+                                        bp = float(getattr(q, 'bp', getattr(q, 'bidPrice', getattr(q, 'bid_price', getattr(q, 'bidP', 0.0)))) or 0.0)
+                                        bq = int(getattr(q, 'bq', getattr(q, 'bidQ', getattr(q, 'bidQuantity', getattr(q, 'bid_qty', 0)))) or 0)
+                                        ap = float(getattr(q, 'ap', getattr(q, 'askPrice', getattr(q, 'ask_price', getattr(q, 'askP', 0.0)))) or 0.0)
+                                        aq = int(getattr(q, 'aq', getattr(q, 'askQ', getattr(q, 'askQuantity', getattr(q, 'ask_qty', 0)))) or 0)
+                                    depth_list.append({'bp': bp, 'bq': bq, 'ap': ap, 'aq': aq})
+
+                                if depth_list:
+                                    meta['depth'] = depth_list
+                                    top_ask_qty = sum(d['aq'] for d in depth_list[:5])
+                                    best_bp = depth_list[0]['bp'] if depth_list else 0.0
+                                    best_ap = depth_list[0]['ap'] if depth_list else 0.0
+                                    self.logger.debug(f"📊 [DEPTH_TICK] {label}: Best Bid=Rs.{best_bp:.2f} | Best Ask=Rs.{best_ap:.2f} | Top-5 Ask Qty={top_ask_qty}")
                             break
                 
                 if not ltp or ltp == 0:
@@ -148,8 +187,11 @@ class UserTrader:
                                       self.logger.debug(f"Skipping incomplete candle data for {instrument_key}: {c}")
                                       continue
 
+                                  from app.utils.timezone import to_ist
+                                  from datetime import timezone
+                                  aware_dt = datetime.fromtimestamp(int(c['ts']) / 1000, tz=timezone.utc)
                                   candle = {
-                                      'timestamp': datetime.fromtimestamp(int(c['ts']) / 1000),
+                                      'timestamp': to_ist(aware_dt).replace(tzinfo=None),
                                       'open': float(c['open']),
                                       'high': float(c['high']),
                                       'low': float(c['low']),
@@ -170,26 +212,45 @@ class UserTrader:
                 
                 # 1. Manage Active Trade (If any)
                 if self.active_trade and candle and instrument_key == self.target_symbol:
-                     # Check Momentum Exit first
-                     state = self.analyzer._get_state(instrument_key)
-                     current_candles = state.candles.copy() if state else []
-                     if current_candles and current_candles[-1]['timestamp'] == candle['timestamp']:
-                         current_candles[-1] = candle
-                     else:
-                         current_candles.append(candle)
-                         
-                     is_momentum_exit = self.analyzer.check_momentum_exit(self.active_trade.trade.trade_type, current_candles)
+                     from app.utils.timezone import to_ist
+                     from datetime import time
+                     ist_time = to_ist(candle['timestamp']).time()
                      
-                     if is_momentum_exit:
-                         self.logger.mandatory(f"🔥 MOMENTUM EXIT TRIGGERED for {self.active_trade.trade.symbol}!")
-                         actions = {"action": "EXIT_ALL", "reason": "MOMENTUM_REVERSAL", "price": ltp}
-                     else:
-                         # Use candle high/low for accurate trailing ATR stops
-                         actions = self.active_trade.update(
-                             current_price=ltp, 
-                             high=candle['high'], 
-                             low=candle['low']
+                     # FORCE_EXIT_ALL_AT check
+                     h_exit, m_exit = map(int, FORCE_EXIT_ALL_AT.split(":"))
+                     if ist_time >= time(h_exit, m_exit):
+                         self.logger.mandatory(
+                             f"⏳ Late-day cutoff reached ({ist_time.strftime('%H:%M:%S')} IST). "
+                             f"Forcing exit of active trade {self.active_trade.trade.id}!"
                          )
+                         # Reject/Cancel pending entry order if it was not filled
+                         try:
+                             await self.execution_service.cancel_order(self.active_trade.entry_order_id)
+                         except Exception as cancel_ex:
+                             self.logger.warning(f"Failed to cancel entry order {self.active_trade.entry_order_id}: {cancel_ex}")
+                             
+                         actions = {"action": "EXIT_ALL", "reason": "LATE_DAY_CUTOFF", "price": ltp}
+                     else:
+                         # Check Momentum Exit first
+                         state = self.analyzer._get_state(instrument_key)
+                         current_candles = state.candles.copy() if state else []
+                         if current_candles and current_candles[-1]['timestamp'] == candle['timestamp']:
+                             current_candles[-1] = candle
+                         else:
+                             current_candles.append(candle)
+                             
+                         is_momentum_exit = self.analyzer.check_momentum_exit(self.active_trade.trade.trade_type, current_candles)
+                         
+                         if is_momentum_exit:
+                             self.logger.mandatory(f"🔥 MOMENTUM EXIT TRIGGERED for {self.active_trade.trade.symbol}!")
+                             actions = {"action": "EXIT_ALL", "reason": "MOMENTUM_REVERSAL", "price": ltp}
+                         else:
+                             # Use candle high/low for accurate trailing ATR stops
+                             actions = self.active_trade.update(
+                                 current_price=ltp, 
+                                 high=candle['high'], 
+                                 low=candle['low']
+                             )
                      
                      if actions:
                         self.logger.info(f"Trade Update ({self.user_id}): {actions}")
@@ -221,6 +282,13 @@ class UserTrader:
                                 # but for now we just reduce the quantity of the active trade so the final exit is smaller.
                                 self.logger.info(f"Partial Exit placed. Remaining quantity: {self.active_trade.trade.quantity}")
                             else:
+                                skipped_reason = (
+                                    f"calculated partial quantity {raw_partial_qty:.1f} is less than "
+                                    f"minimum lot size of {self.lot_size}"
+                                )
+                                self.logger.warning(
+                                    f"[PARTIAL_EXIT_AUDIT] partial_exit_skipped_reason='{skipped_reason}'"
+                                )
                                 self.logger.warning(
                                     f"Partial exit calculated quantity ({raw_partial_qty:.1f}) is less than "
                                     f"a single lot of {self.lot_size} (or rounds to 0). Skipping partial exit."
@@ -242,12 +310,17 @@ class UserTrader:
                             # Calculate PnL using ACTUAL OPTION PRICE
                             # Priority 1: Fetch live LTP from REST API (ground truth at exit moment)
                             exit_option_price = 0.0
+                            ltp_source = "LIVE_LTP"
+                            ltp_age_seconds = 0.0
+                            
                             try:
                                 exit_option_price = await self.market_data_service.get_market_status(
                                     self.active_trade.trade.symbol
                                 )
                                 if exit_option_price > 0:
                                     self.logger.info(f"[EXIT] Live LTP fetched for {self.active_trade.trade.symbol}: {exit_option_price}")
+                                    ltp_source = "LIVE_LTP"
+                                    ltp_age_seconds = 0.0
                             except Exception as ltp_ex:
                                 self.logger.warning(f"[EXIT] Live LTP fetch failed: {ltp_ex}. Falling back to cache.")
 
@@ -256,14 +329,27 @@ class UserTrader:
                                 for label, meta in self.strike_metadata.items():
                                     if meta.get('instrument_key') == self.active_trade.trade.symbol:
                                         exit_option_price = meta.get('ltp', 0)
+                                        last_update = meta.get('last_update_time')
                                         if exit_option_price > 0:
-                                            self.logger.warning(f"[EXIT] Using cached LTP for {self.active_trade.trade.symbol}: {exit_option_price} (may be stale)")
+                                            ltp_source = "CACHED_LTP"
+                                            ltp_age_seconds = (datetime.now() - last_update).total_seconds() if last_update else 999.0
+                                            self.logger.warning(
+                                                f"[EXIT] Using cached LTP for {self.active_trade.trade.symbol}: "
+                                                f"{exit_option_price} (Age: {ltp_age_seconds:.2f}s)"
+                                            )
+                                            if ltp_age_seconds > 2.0:
+                                                self.logger.warning(
+                                                    f"[EXIT] ⚠️ STALE PRICE WARNING: Cached LTP age ({ltp_age_seconds:.2f}s) "
+                                                    f"is greater than 2 seconds!"
+                                                )
                                         break
 
                             # Priority 3: Use entry price as last resort (0 PnL is better than wrong PnL)
                             if exit_option_price == 0 or exit_option_price > 10000:
                                 self.logger.warning(f"[EXIT] Could not get valid option LTP for {self.active_trade.trade.symbol}. Using entry price — PnL will be 0.")
                                 exit_option_price = self.active_trade.entry_price
+                                ltp_source = "ENTRY_FALLBACK"
+                                ltp_age_seconds = 999.0
 
                             entry = self.active_trade.entry_price
                             # For Long CALL or Long PUT, PnL = (Exit - Entry) * Qty
@@ -292,6 +378,8 @@ class UserTrader:
                             self.active_trade.trade.exit.price = float(exit_option_price)
                             self.active_trade.trade.exit.order_id = exit_resp.get("data", {}).get("order_id")
                             self.active_trade.trade.exit.reason = reason
+                            self.active_trade.trade.exit.ltp_source = ltp_source
+                            self.active_trade.trade.exit.ltp_age_seconds = float(ltp_age_seconds)
                             self.active_trade.trade.pnl.absolute = float(pnl_amt)
                             
                             db = await get_database()
@@ -306,15 +394,65 @@ class UserTrader:
                             # Start SL cooldown timer to prevent immediate re-entry
                             if reason == "STOP_LOSS":
                                 self.last_sl_time = datetime.now()
-                                cooldown_end = self.last_sl_time + timedelta(minutes=self.sl_cooldown_minutes)
+                                self.consecutive_losses += 1
+
+                                # Phase 6: compute dynamic cooldown duration
+                                if self.config.get("ENABLE_DYNAMIC_COOLDOWN", False):
+                                    if self.consecutive_losses >= 2:
+                                        effective_cooldown = 5
+                                    elif self.consecutive_losses == 1:
+                                        effective_cooldown = 3
+                                    else:
+                                        effective_cooldown = 1
+                                else:
+                                    effective_cooldown = self.sl_cooldown_minutes
+
+                                cooldown_end = self.last_sl_time + timedelta(minutes=effective_cooldown)
                                 self.logger.mandatory(
-                                    f"🕐 SL Cooldown STARTED — no new entries for {self.sl_cooldown_minutes} min "
-                                    f"(until {cooldown_end.strftime('%H:%M:%S')})"
+                                    f"🕐 SL Cooldown STARTED — {effective_cooldown} min "
+                                    f"(consec_losses={self.consecutive_losses}) "
+                                    f"until {cooldown_end.strftime('%H:%M:%S')}"
                                 )
+                            else:
+                                # Winning trade — reset the consecutive loss counter
+                                self.consecutive_losses = 0
 
                             self.active_trade = None
                      
                      continue
+                      
+                # End-of-Day Open-Trade Audit check
+                if candle and instrument_key == self.target_symbol:
+                    from app.utils.timezone import to_ist
+                    from datetime import time
+                    ist_time = to_ist(candle['timestamp']).time()
+                    h_audit, m_audit = map(int, EOD_AUDIT_AT.split(":"))
+                    if ist_time >= time(h_audit, m_audit):
+                        if not getattr(self, 'eod_audit_done', False):
+                            self.eod_audit_done = True
+                            self.logger.info("Executing End-of-Day Open-Trade Audit...")
+                            if self.active_trade:
+                                self.logger.critical(
+                                    f"[AUDIT] 🚨 CRITICAL WARNING: Active trade {self.active_trade.trade.id} "
+                                    f"({self.active_trade.trade.symbol}) remains in status {self.active_trade.trade.status} "
+                                    f"at market close (15:30 IST)!"
+                                )
+                            db = await get_database()
+                            today_start = datetime.combine(candle['timestamp'].date(), datetime.min.time())
+                            cursor = db.trades.find({
+                                "user_id": self.user_id,
+                                "created_at": {"$gte": today_start},
+                                "status": {"$ne": TradeStatus.CLOSED}
+                            })
+                            unclosed = await cursor.to_list(length=100)
+                            if unclosed:
+                                for ut in unclosed:
+                                    if self.active_trade and ut.get('id') == self.active_trade.trade.id:
+                                        continue
+                                    self.logger.critical(
+                                        f"[AUDIT] 🚨 CRITICAL WARNING: Trade {ut.get('id')} ({ut.get('symbol')}) "
+                                        f"remains in status {ut.get('status')} at market close (15:30 IST)!"
+                                    )
 
                 # 2. Analyze for New Signals
                 if is_index:
@@ -352,13 +490,24 @@ class UserTrader:
         async with self._signal_lock:
             if self.active_trade: return
 
-        # SL Cooldown Check: block re-entry for sl_cooldown_minutes after any stop-loss
+        # SL Cooldown Check: block re-entry for the computed cooldown window
         if self.last_sl_time is not None:
             elapsed_min = (datetime.now() - self.last_sl_time).total_seconds() / 60
-            if elapsed_min < self.sl_cooldown_minutes:
-                remaining = self.sl_cooldown_minutes - elapsed_min
+
+            if self.config.get("ENABLE_DYNAMIC_COOLDOWN", False):
+                if self.consecutive_losses >= 2:
+                    effective_cooldown = 5
+                elif self.consecutive_losses == 1:
+                    effective_cooldown = 3
+                else:
+                    effective_cooldown = 1
+            else:
+                effective_cooldown = self.sl_cooldown_minutes
+
+            if elapsed_min < effective_cooldown:
+                remaining = effective_cooldown - elapsed_min
                 self.logger.mandatory(
-                    f"🚫 Signal REJECTED (SL Cooldown): {signal['signal']} | "
+                    f"🚫 Signal REJECTED (SL Cooldown {effective_cooldown}m): {signal['signal']} | "
                     f"{remaining:.1f} min remaining | Setup: {signal.get('setup', '?')}"
                 )
                 return
@@ -472,14 +621,65 @@ class UserTrader:
             self.logger.error(f"Strike {strike_key} NOT FOUND in strike map. Aborting Trade.")
             return
 
+        # --- Depth & Spread Gating Filter ---
+        if self.config.get("ENABLE_DEPTH_GATING", False):
+            meta = self.strike_metadata.get(strike_label)
+            if meta:
+                depth = meta.get('depth', [])
+                if not depth:
+                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Depth): No Market Depth data available for {strike_label}")
+                    return
+                
+                # 1. Spread Check
+                best_bid = depth[0]['bp']
+                best_ask = depth[0]['ap']
+                spread = best_ask - best_bid
+                max_spread = self.config.get("MAX_SPREAD_WIDTH", 5.0)
+                if best_bid > 0 and best_ask > 0 and spread > max_spread:
+                    self.logger.info(f"[ANALYSIS] NEUTRAL | blocked_by_wide_spread | setup={signal.get('setup')} | direction={signal.get('signal')} | price={signal.get('entry_price', 0.0):.2f} | atr={signal.get('atr', 0.0):.2f}")
+                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Spread): blocked_by_wide_spread for {strike_label} (Spread: Rs.{spread:.2f} > Max: Rs.{max_spread:.2f})")
+                    return
+                
+                # 2. Liquidity (Depth Qty) Check
+                # Buying option requires executing against the ASK side depth
+                # Scale min depth required to order quantity (default 30 contracts / 1 lot)
+                min_depth_qty = self.config.get("MIN_DEPTH_QTY", 30)
+                cumulative_qty = sum(level['aq'] for level in depth[:5])
+                
+                self.logger.mandatory(
+                    f"📊 [DEPTH_AUDIT] {strike_label} | Best Bid: Rs.{best_bid:.2f} | Best Ask: Rs.{best_ask:.2f} | "
+                    f"Spread: Rs.{spread:.2f} | 5-Level Ask Qty: {cumulative_qty} | Min Req: {min_depth_qty} | "
+                    f"Raw Depth: {depth[:3]}"
+                )
+
+                if cumulative_qty < min_depth_qty:
+                    self.logger.info(f"[ANALYSIS] NEUTRAL | blocked_by_thin_depth | setup={signal.get('setup')} | direction={signal.get('signal')} | price={signal.get('entry_price', 0.0):.2f} | atr={signal.get('atr', 0.0):.2f}")
+                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Depth): blocked_by_thin_depth for {strike_label} (Depth: {cumulative_qty} < Min: {min_depth_qty})")
+                    return
+
         # 2. Place Broker Order
-        lots = self.config.get("lots", 1)
+        base_lots = self.config.get("lots", 1)
+        size_multiplier = signal.get("size_multiplier", 1.0)
+        lots = base_lots * size_multiplier
 
         # Validate: fractional lots produce sub-lot quantities (e.g. 0.5 × 30 = 15)
         # Always round UP to the nearest full lot so we never trade a broken lot.
         raw_qty = lots * self.lot_size
-        full_lots = max(1, round(raw_qty / self.lot_size))  # minimum 1 lot
+        import math
+        full_lots = max(1, math.ceil(raw_qty / self.lot_size))  # minimum 1 lot
         qty = int(full_lots * self.lot_size)
+
+        # Sizing Audit Logging
+        rounding_applied = qty != int(raw_qty)
+        requested_qty = int(raw_qty)
+        actual_qty = qty
+        effective_size_multiplier = float(qty / (base_lots * self.lot_size))
+        self.logger.mandatory(
+            f"[SIZING_AUDIT] requested_size_multiplier={size_multiplier:.2f} | "
+            f"requested_qty={requested_qty} | actual_qty={actual_qty} | "
+            f"effective_size_multiplier={effective_size_multiplier:.2f} | "
+            f"rounding_applied={rounding_applied}"
+        )
 
         if qty != int(raw_qty):
             self.logger.warning(
@@ -562,153 +762,130 @@ class UserTrader:
         
         print(f"[OK] Trade Initialized (Order {order_id})")
 
+    async def _initialize_or_refresh_option_chain(self):
+        """Fetch option chain and populate strike mapping and analyzer context."""
+        symbol_index = self.target_symbol
+        step = 100 if "Bank" in symbol_index else 50
+        
+        # Normalize key to be safe
+        symbol_index_norm = self.market_data_service.normalize_instrument_key(symbol_index)
+        
+        # 1. Get Spot Price to identify ATM
+        market_status = await self.market_data_service.get_market_status(symbol_index_norm)
+        if not market_status or market_status == 0:
+            # Fallback: Get from last processed candle if LTP API is failing/slow
+            state = self.analyzer._get_state(symbol_index)
+            if state and state.candles:
+                market_status = state.candles[-1]['close']
+                print(f"[INFO] LTP API returned 0. Using fallback from last candle: {market_status}")
+            else:
+                raise ValueError(f"Market Status for {symbol_index_norm} is 0 and no fallback available.")
+        
+        # 2. Fetch Option Chain (Current Expiry)
+        expiry = await self.market_data_service.get_next_expiry(symbol_index_norm)
+        
+        # Fetch chain
+        chain_data = await self.market_data_service.fetch_option_chain(symbol_index_norm, expiry)
+        
+        # 3. Extract Strikes & PCR
+        sub_keys, metadata = self.market_data_service.extract_target_strikes(
+            chain_data, market_status, step=step
+        )
+        
+        # Debug: If chain has data but we subscribed to 0, show what's available
+        if not sub_keys and chain_data.get('data'):
+            avail = [str(x['strike_price']) for x in chain_data['data'][:5]]
+            print(f"[DEBUG] Chain found but no strikes near {market_status}. Available: {', '.join(avail)}...")
+        
+        # Update local strike map
+        old_metadata = self.strike_metadata.copy()
+        self.strike_metadata = metadata.get('strikes', {})
+        
+        # Preserve active trade's symbol in metadata so we don't lose its LTP updates
+        if self.active_trade and self.active_trade.trade.label:
+            active_label = self.active_trade.trade.label
+            active_key = self.active_trade.trade.symbol
+            if active_label not in self.strike_metadata:
+                self.logger.info(f"Preserving active trade strike {active_label} in metadata")
+                if active_label in old_metadata:
+                    self.strike_metadata[active_label] = old_metadata[active_label]
+                else:
+                    trade_type = self.active_trade.trade.trade_type
+                    self.strike_metadata[active_label] = {
+                        "instrument_key": active_key,
+                        "ltp": self.active_trade.trade.entry.price or 0,
+                        "type": trade_type.name if hasattr(trade_type, "name") else str(trade_type)
+                    }
+                if active_key not in sub_keys:
+                    sub_keys.append(active_key)
+
+        for skey, sval in self.strike_metadata.items():
+            self.strike_map[skey] = sval['instrument_key']
+        
+        pcr = metadata.get('pcr', 0)
+        total_call_oi = metadata.get('total_call_oi', 0)
+        total_put_oi = metadata.get('total_put_oi', 0)
+        
+        print(f"[MARKET] Spot={market_status} | PCR={pcr:.2f} | Subs={len(sub_keys)}")
+        
+        # 4. Update Context in Analyzer Instance
+        self.analyzer.update_context(
+            symbol_index, 
+            pcr=pcr,
+            oi_data={
+                "timestamp": datetime.now(),
+                "pcr": pcr,
+                "call_oi": total_call_oi,
+                "put_oi": total_put_oi
+            }
+        )
+        
+        # 5. Update WebSocket Subscriptions
+        all_keys = [symbol_index] + sub_keys
+        if self.ws_client:
+            if self.ws_client.is_connected:
+                self.ws_client.subscribe(all_keys, mode="full")
+            else:
+                print(f"[WARN] WebSocket for {self.user_id} not connected. Skipping subscription update.")
+        
+        # 6. Save Market Snapshot (Detailed)
+        state = self.analyzer._get_state(symbol_index)
+        if state:
+            db = await get_database()
+            snapshot = {
+                "user_id": self.user_id,
+                "timestamp": datetime.now(),
+                "symbol": symbol_index,
+                "pcr": float(pcr),
+                "spot_price": float(market_status),
+                "cpr": state.cpr if state.cpr.get('pivot', 0) > 0 else None,
+                "indicators": state.last_indicators,
+                "rejection_reason": state.last_rejection_reason
+            }
+            
+            # Add current VWAP if available
+            if state.vwap['cum_vol'] > 0:
+                 snapshot["indicators"]["vwap"] = float(state.vwap['cum_pv'] / state.vwap['cum_vol'])
+
+            await db.snapshots.insert_one(snapshot)
+
     async def _refresh_option_chain_eagerly(self):
         """Helper to force an early refresh of the option chain due to sudden price movement."""
         self.logger.info("Eager Option Chain Refresh Triggered.")
         try:
-            # Reusing the existing loop logic but running it once
-            symbol_index = self.target_symbol
-            step = 100 if "Bank" in symbol_index else 50
-            symbol_index_norm = self.market_data_service.normalize_instrument_key(symbol_index)
-            
-            market_status = await self.market_data_service.get_market_status(symbol_index_norm)
-            if market_status > 0:
-                 expiry = await self.market_data_service.get_next_expiry(symbol_index_norm)
-                 chain_data = await self.market_data_service.fetch_option_chain(symbol_index_norm, expiry)
-                 sub_keys, metadata = self.market_data_service.extract_target_strikes(chain_data, market_status, step=step)
-                 
-                 self.strike_metadata = metadata.get('strikes', {})
-                 for skey, sval in self.strike_metadata.items():
-                     self.strike_map[skey] = sval['instrument_key']
-                 
-                 # Subscribe
-                 all_keys = [symbol_index] + sub_keys
-                 if self.ws_client and self.ws_client.is_connected:
-                     self.ws_client.subscribe(all_keys, mode="full")
-                     
-                 self.logger.info(f"Eager Refresh Complete. Subscribed to {len(sub_keys)} strikes.")
+            await self._initialize_or_refresh_option_chain()
         except Exception as e:
             self.logger.exception("Error in eager option chain refresh")
 
     async def update_option_chain_loop(self):
         """Periodic task to fetch Option Chain and update subscriptions"""
         print(f"[INFO] Starting Option Chain Loop for {self.target_symbol}")
-        symbol_index = self.target_symbol
         
         while self.is_active:
             try:
-                # 0. Asset-Specific Setup
-                # Determine Step: Bank Nifty = 100, Nifty 50 = 50
-                step = 100 if "Bank" in symbol_index else 50
-                
-                # Normalize key to be safe
-                symbol_index_norm = self.market_data_service.normalize_instrument_key(symbol_index)
-                
-                # 1. Get Spot Price to identify ATM
-                market_status = await self.market_data_service.get_market_status(symbol_index_norm)
-                if not market_status or market_status == 0:
-                    # Fallback: Get from last processed candle if LTP API is failing/slow
-                    state = self.analyzer._get_state(symbol_index)
-                    if state and state.candles:
-                        market_status = state.candles[-1]['close']
-                        print(f"[INFO] LTP API returned 0. Using fallback from last candle: {market_status}")
-                    else:
-                        print(f"[WARN] Market Status for {symbol_index_norm} is 0 and no fallback available. Retrying in 30s...")
-                        await asyncio.sleep(30)
-                        continue
-                
-                # 2. Fetch Option Chain (Current Expiry)
-                expiry = await self.market_data_service.get_next_expiry(symbol_index_norm)
-                
-                # Fetch chain
-                chain_data = await self.market_data_service.fetch_option_chain(symbol_index_norm, expiry)
-                
-                # 3. Extract Strikes & PCR
-                sub_keys, metadata = self.market_data_service.extract_target_strikes(
-                    chain_data, market_status, step=step
-                )
-                
-                # Debug: If chain has data but we subscribed to 0, show what's available
-                if not sub_keys and chain_data.get('data'):
-                    avail = [str(x['strike_price']) for x in chain_data['data'][:5]]
-                    print(f"[DEBUG] Chain found but no strikes near {market_status}. Available: {', '.join(avail)}...")
-                
-                # Update local strike map
-                old_metadata = self.strike_metadata.copy()
-                self.strike_metadata = metadata.get('strikes', {})
-                
-                # Preserve active trade's symbol in metadata so we don't lose its LTP updates
-                if self.active_trade and self.active_trade.trade.label:
-                    active_label = self.active_trade.trade.label
-                    active_key = self.active_trade.trade.symbol
-                    if active_label not in self.strike_metadata:
-                        self.logger.info(f"Preserving active trade strike {active_label} in metadata")
-                        if active_label in old_metadata:
-                            self.strike_metadata[active_label] = old_metadata[active_label]
-                        else:
-                            trade_type = self.active_trade.trade.trade_type
-                            self.strike_metadata[active_label] = {
-                                "instrument_key": active_key,
-                                "ltp": self.active_trade.trade.entry.price or 0,
-                                "type": trade_type.name if hasattr(trade_type, "name") else str(trade_type)
-                            }
-                        if active_key not in sub_keys:
-                            sub_keys.append(active_key)
-
-                for skey, sval in self.strike_metadata.items():
-                    self.strike_map[skey] = sval['instrument_key']
-                
-                pcr = metadata.get('pcr', 0)
-                total_call_oi = metadata.get('total_call_oi', 0)
-                total_put_oi = metadata.get('total_put_oi', 0)
-                
-                print(f"[MARKET] Spot={market_status} | PCR={pcr:.2f} | Subs={len(sub_keys)}")
-                
-                # 4. Update Context in Analyzer Instance
-                self.analyzer.update_context(
-                    symbol_index, 
-                    pcr=pcr,
-                    oi_data={
-                        "timestamp": datetime.now(),
-                        "pcr": pcr,
-                        "call_oi": total_call_oi,
-                        "put_oi": total_put_oi
-                    }
-                )
-                
-                # 5. Update WebSocket Subscriptions
-                # Subscribe to Index + Options
-                all_keys = [symbol_index] + sub_keys
-                if self.ws_client:
-                    if self.ws_client.is_connected:
-                        self.ws_client.subscribe(all_keys, mode="full")
-                    else:
-                        print(f"[WARN] WebSocket for {self.user_id} not connected. Skipping subscription update.")
-                
-                # 6. Save Market Snapshot (Detailed)
-                state = self.analyzer._get_state(symbol_index)
-                if state:
-                    db = await get_database()
-                    snapshot = {
-                        "user_id": self.user_id,
-                        "timestamp": datetime.now(),
-                        "symbol": symbol_index,
-                        "pcr": float(pcr),
-                        "spot_price": float(market_status),
-                        "cpr": state.cpr if state.cpr.get('pivot', 0) > 0 else None,
-                        "indicators": state.last_indicators,
-                        "rejection_reason": state.last_rejection_reason
-                    }
-                    
-                    # Add current VWAP if available
-                    if state.vwap['cum_vol'] > 0:
-                         snapshot["indicators"]["vwap"] = float(state.vwap['cum_pv'] / state.vwap['cum_vol'])
-
-                    await db.snapshots.insert_one(snapshot)
-
+                await self._initialize_or_refresh_option_chain()
                 # Wait 5 minutes
                 await asyncio.sleep(300)
-                
             except Exception as e:
                 self.logger.exception("Option Chain Loop Error")
                 await asyncio.sleep(60)
@@ -798,6 +975,14 @@ class UserTrader:
         except Exception as e:
              print(f"[WARN] Warmup Failed: {e}")
         
+        # 1.5 Synchronous Initial Option Chain Load (Fixes startup race condition)
+        try:
+             self.logger.info("Performing initial option chain fetch synchronously...")
+             await self._initialize_or_refresh_option_chain()
+             self.logger.info("Initial option chain fetched successfully. Strike map is ready.")
+        except Exception as e:
+             self.logger.error(f"Initial option chain fetch failed: {e}")
+
         # Start WebSocket in background task
         ws_task = asyncio.create_task(self.ws_client.start())
         self.bg_tasks.append(ws_task)
@@ -821,6 +1006,33 @@ class UserTrader:
         print(f"[STOP] Stopping trading for user {self.user_id}")
         self.is_active = False
         await self.audit_log.log("TRADING_SESSION_STOP")
+        
+        # Open-Trade Audit at Shutdown
+        if self.active_trade:
+            self.logger.critical(
+                f"[AUDIT] 🚨 CRITICAL WARNING: Active trade {self.active_trade.trade.id} "
+                f"({self.active_trade.trade.symbol}) remains in status {self.active_trade.trade.status} "
+                f"at session shutdown!"
+            )
+        try:
+            db = await get_database()
+            today_start = datetime.combine(datetime.today(), datetime.min.time())
+            cursor = db.trades.find({
+                "user_id": self.user_id,
+                "created_at": {"$gte": today_start},
+                "status": {"$ne": TradeStatus.CLOSED}
+            })
+            unclosed_trades = await cursor.to_list(length=100)
+            if unclosed_trades:
+                for ut in unclosed_trades:
+                    if self.active_trade and ut.get('id') == self.active_trade.trade.id:
+                        continue
+                    self.logger.critical(
+                        f"[AUDIT] 🚨 CRITICAL WARNING: Trade {ut.get('id')} ({ut.get('symbol')}) "
+                        f"remains in status {ut.get('status')} at session shutdown audit!"
+                    )
+        except Exception as audit_ex:
+            self.logger.error(f"Failed to perform shutdown open-trade DB audit: {audit_ex}")
         
         # Stop Web Socket
         if self.ws_client:

@@ -191,11 +191,13 @@ def get_volume_ratio(current: Dict[str, Any], recent_candles: List[Dict[str, Any
     if len(recent_candles) < 5:
         return 1.0 # Neutral
     
+    curr_vol = float(current.get('volume', 0))
     vols = [float(c.get('volume', 0)) for c in recent_candles]
     avg_vol = sum(vols) / len(vols)
-    if avg_vol == 0: return 1.0
     
-    curr_vol = float(current.get('volume', 0))
+    if curr_vol == 0 or avg_vol == 0:
+        return 1.0
+    
     return curr_vol / avg_vol
 
 def check_volume_breakout(current: Dict[str, Any], recent_candles: List[Dict[str, Any]], multiplier: float = 1.2) -> bool:
@@ -211,6 +213,9 @@ def check_volume_breakout(current: Dict[str, Any], recent_candles: List[Dict[str
     avg_vol = sum(vols) / len(vols)
     
     curr_vol = float(current.get('volume', 0))
+    
+    if curr_vol == 0 or avg_vol == 0:
+        return True # Default to True for index data to bypass filter
     
     return curr_vol > multiplier * avg_vol
 
@@ -312,7 +317,8 @@ def is_evening_star(current: Dict[str, Any], prev1: Dict[str, Any], prev2: Dict[
 
 def check_double_top_bottom(candles: List[Dict[str, Any]]) -> Tuple[bool, bool]:
     """
-    Identifies if a Double Top (M) or Double Bottom (W) structure exists in the recent history.
+    Identifies if a Double Top (M) or Double Bottom (W) structure exists in the recent history
+    AND the current close price is within a valid breakout or rebound zone.
     We look for two recent pivot highs/lows that are roughly equal (within 0.3% of each other).
     """
     if len(candles) < 20: 
@@ -321,31 +327,62 @@ def check_double_top_bottom(candles: List[Dict[str, Any]]) -> Tuple[bool, bool]:
     recent = candles[-30:] # Last 30 mins
     highs = [c['high'] for c in recent]
     lows = [c['low'] for c in recent]
+    closes = [c['close'] for c in recent]
+    current_close = closes[-1]
     
-    pivot_highs = []
-    pivot_lows = []
+    pivot_highs_idx = []
+    pivot_lows_idx = []
     
     for i in range(2, len(recent)-2):
         if highs[i] > highs[i-1] and highs[i] > highs[i-2] and highs[i] > highs[i+1] and highs[i] > highs[i+2]:
-            pivot_highs.append(highs[i])
+            pivot_highs_idx.append(i)
         if lows[i] < lows[i-1] and lows[i] < lows[i-2] and lows[i] < lows[i+1] and lows[i] < lows[i+2]:
-            pivot_lows.append(lows[i])
+            pivot_lows_idx.append(i)
             
     is_double_top = False
     is_double_bottom = False
     
-    if len(pivot_highs) >= 2:
-        last_ph = pivot_highs[-1]
-        prev_ph = pivot_highs[-2]
+    if len(pivot_highs_idx) >= 2:
+        ph1_idx = pivot_highs_idx[-2]
+        ph2_idx = pivot_highs_idx[-1]
+        ph1 = highs[ph1_idx]
+        ph2 = highs[ph2_idx]
         # Must be within 0.3% (e.g. 150 points on 50,000)
-        if abs(last_ph - prev_ph) / prev_ph < 0.003:
-            is_double_top = True
+        if abs(ph2 - ph1) / ph1 < 0.003:
+            # Found a double top structure. Now validate the close price zone.
+            resistance_val = (ph1 + ph2) / 2.0
+            # Neckline is the lowest low between the two peaks
+            neckline_val = min(lows[ph1_idx:ph2_idx+1])
             
-    if len(pivot_lows) >= 2:
-        last_pl = pivot_lows[-1]
-        prev_pl = pivot_lows[-2]
-        if abs(last_pl - prev_pl) / prev_pl < 0.003:
-            is_double_bottom = True
+            # Valid zones:
+            # 1. Resistance Rebound: close is close to resistance (within 0.5% below it)
+            is_near_resistance = resistance_val * 0.995 <= current_close <= resistance_val * 1.002
+            # 2. Neckline Breakdown: close is breaking or retesting neckline (within 0.3% range)
+            is_neckline_breakdown = neckline_val * 0.997 <= current_close <= neckline_val * 1.002
+            
+            if is_near_resistance or is_neckline_breakdown:
+                is_double_top = True
+            
+    if len(pivot_lows_idx) >= 2:
+        pl1_idx = pivot_lows_idx[-2]
+        pl2_idx = pivot_lows_idx[-1]
+        pl1 = lows[pl1_idx]
+        pl2 = lows[pl2_idx]
+        # Must be within 0.3%
+        if abs(pl2 - pl1) / pl1 < 0.003:
+            # Found a double bottom structure. Validate close price zone.
+            support_val = (pl1 + pl2) / 2.0
+            # Neckline is the highest high between the two bottoms
+            neckline_val = max(highs[pl1_idx:pl2_idx+1])
+            
+            # Valid zones:
+            # 1. Support Rebound: close is close to support (within 0.5% above it)
+            is_near_support = support_val * 0.998 <= current_close <= support_val * 1.005
+            # 2. Neckline Breakout: close is breaking or retesting neckline (within 0.3% range)
+            is_neckline_breakout = neckline_val * 0.998 <= current_close <= neckline_val * 1.003
+            
+            if is_near_support or is_neckline_breakout:
+                is_double_bottom = True
             
     return is_double_top, is_double_bottom
 
@@ -362,40 +399,72 @@ def check_head_and_shoulders(candles: List[Dict[str, Any]]) -> Tuple[bool, bool]
     recent = candles[-50:] # Look further back for H&S
     highs = [c['high'] for c in recent]
     lows = [c['low'] for c in recent]
+    closes = [c['close'] for c in recent]
+    current_close = closes[-1]
     
-    pivot_highs = []
-    pivot_lows = []
+    pivot_highs_idx = []
+    pivot_lows_idx = []
     
     for i in range(2, len(recent)-2):
         if highs[i] > highs[i-1] and highs[i] > highs[i-2] and highs[i] > highs[i+1] and highs[i] > highs[i+2]:
-            pivot_highs.append(highs[i])
+            pivot_highs_idx.append(i)
         if lows[i] < lows[i-1] and lows[i] < lows[i-2] and lows[i] < lows[i+1] and lows[i] < lows[i+2]:
-            pivot_lows.append(lows[i])
+            pivot_lows_idx.append(i)
             
     is_hs_top = False
     is_hs_bottom = False
     
-    if len(pivot_highs) >= 3:
-        rs = pivot_highs[-1]
-        head = pivot_highs[-2]
-        ls = pivot_highs[-3]
+    if len(pivot_highs_idx) >= 3:
+        rs_idx = pivot_highs_idx[-1]
+        head_idx = pivot_highs_idx[-2]
+        ls_idx = pivot_highs_idx[-3]
+        
+        rs = highs[rs_idx]
+        head = highs[head_idx]
+        ls = highs[ls_idx]
         
         # Head must be highest
         if head > ls and head > rs:
             # Shoulders roughly equal (within 0.5%)
             if abs(ls - rs) / max(ls, rs) < 0.005:
-                is_hs_top = True
+                # Found a Head & Shoulders Top. Now validate neckline breakout.
+                # Trough 1 is the lowest low between Left Shoulder and Head
+                t1_val = min(lows[ls_idx:head_idx+1])
+                # Trough 2 is the lowest low between Head and Right Shoulder
+                t2_val = min(lows[head_idx:rs_idx+1])
                 
-    if len(pivot_lows) >= 3:
-        rs = pivot_lows[-1]
-        head = pivot_lows[-2]
-        ls = pivot_lows[-3]
+                # Neckline level is the average of the two troughs
+                neckline_val = (t1_val + t2_val) / 2.0
+                
+                # Breakdown Check: close is breaking or retesting neckline
+                if neckline_val * 0.997 <= current_close <= neckline_val * 1.002:
+                    is_hs_top = True
+                
+    if len(pivot_lows_idx) >= 3:
+        rs_idx = pivot_lows_idx[-1]
+        head_idx = pivot_lows_idx[-2]
+        ls_idx = pivot_lows_idx[-3]
+        
+        rs = lows[rs_idx]
+        head = lows[head_idx]
+        ls = lows[ls_idx]
         
         # Head must be lowest
         if head < ls and head < rs:
             # Shoulders roughly equal (within 0.5%)
             if abs(ls - rs) / max(ls, rs) < 0.005:
-                is_hs_bottom = True
+                # Found an Inverse H&S. Validate neckline breakout.
+                # Peak 1 is the highest high between Left Shoulder and Head
+                p1_val = max(highs[ls_idx:head_idx+1])
+                # Peak 2 is the highest high between Head and Right Shoulder
+                p2_val = max(highs[head_idx:rs_idx+1])
+                
+                # Neckline level is the average of the two peaks
+                neckline_val = (p1_val + p2_val) / 2.0
+                
+                # Breakout Check: close is breaking or retesting neckline
+                if neckline_val * 0.998 <= current_close <= neckline_val * 1.003:
+                    is_hs_bottom = True
                 
     return is_hs_top, is_hs_bottom
 
@@ -434,6 +503,18 @@ def identify_patterns(candles: List[Dict[str, Any]], key_levels: List[float] = N
     is_dtop, is_dbottom = check_double_top_bottom(candles)
     is_hs_top, is_hs_bottom = check_head_and_shoulders(candles)
 
+    # Mutual exclusion rules
+    if is_hs_top:
+        is_dtop = False
+    if is_hs_bottom:
+        is_dbottom = False
+
+    if is_dtop and is_dbottom:
+        if current['close'] >= previous['close']:
+            is_dtop = False
+        else:
+            is_dbottom = False
+
     # Location Validation (Dynamic S/R Zone)
     # The book defines support/resistance as 'zones', not exact prices. Use 0.05% buffer (~25 pts on Bank Nifty)
     ham_rejected_level = False
@@ -448,7 +529,7 @@ def identify_patterns(candles: List[Dict[str, Any]], key_levels: List[float] = N
                 ss_rejected_level = True
 
     result = {
-        "strong_candle": is_strong_candle(current),
+        "strong_candle": "NEUTRAL" if is_doji_candle else is_strong_candle(current),
         "is_hammer": is_ham,
         "ham_at_level": ham_rejected_level,
         "is_shooting_star": is_ss,

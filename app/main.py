@@ -47,7 +47,11 @@ async def start_trading(data: StartTradingRequest):
                     "capital": data.capital,
                     "PAPER_TRADING": data.trade_mode in ["PAPER", "VIRTUAL"],
                     "DEBUG_MODE": data.DEBUG_MODE,
-                    "AI_VALIDATION": data.USE_AI_VALIDATION
+                    "AI_VALIDATION": data.USE_AI_VALIDATION,
+                    "ENABLE_HS_TOP": False,
+                    "ENABLE_DEPTH_GATING": True,
+                    "MIN_DEPTH_QTY": 30,
+                    "MAX_SPREAD_WIDTH": 5.0
                 }
             }
         }
