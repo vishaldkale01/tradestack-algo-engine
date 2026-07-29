@@ -30,6 +30,8 @@ class TradeExit(BaseModel):
     price: Optional[float] = None
     time: Optional[datetime] = None
     reason: Optional[str] = None # SL_HIT, TARGET_HIT, RISK_LIMIT, MANUAL
+    ltp_source: Optional[str] = None # LIVE_LTP, CACHED_LTP, ENTRY_FALLBACK
+    ltp_age_seconds: Optional[float] = None
 
 class RiskParams(BaseModel):
     initial_sl: Optional[float] = None

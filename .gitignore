@@ -31,3 +31,13 @@ venv.bak/
 *.swo
 *~
 .DS_Store
+
+# Upstox instrument master cache (auto-downloaded on startup)
+NSE.json.gz
+
+# Backtest / scratch outputs
+backtests/data/
+backtests/reports/
+scripts/output.csv
+logs/
+scratch/reports

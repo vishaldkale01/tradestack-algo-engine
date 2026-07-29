@@ -31,6 +31,7 @@ class CustomLogger:
         self.debug_enabled = debug_enabled
         self.log_to_file = log_to_file
         self.log_dir = "logs"
+        self.console_enabled = True
         
         # Ensure Windows terminal supports ANSI colors
         if os.name == 'nt':
@@ -41,6 +42,8 @@ class CustomLogger:
                 os.makedirs(self.log_dir)
         
     def _log(self, level_name: str, message: str, color: str = "", icon: str = ""):
+        if not getattr(self, 'console_enabled', True) and not getattr(self, 'log_to_file', True):
+            return
         now = datetime.now()
         # Concise time for console (no date), full for file
         console_time = now.strftime("%H:%M:%S.%f")[:-3]
@@ -65,7 +68,16 @@ class CustomLogger:
             f"{color}{message}{Colors.RESET}"
         )
         
-        print(console_entry)
+        if self.console_enabled:
+            try:
+                print(console_entry)
+            except UnicodeEncodeError:
+                import sys
+                try:
+                    encoding = sys.stdout.encoding or 'utf-8'
+                    print(console_entry.encode(encoding, errors='replace').decode(encoding))
+                except Exception:
+                    print(message)
         
         # File output (persistent)
         if self.log_to_file:

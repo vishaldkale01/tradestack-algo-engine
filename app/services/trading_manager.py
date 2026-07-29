@@ -9,13 +9,18 @@ from app.services.risk_engine import RiskEngine
 from datetime import datetime, date, timedelta
 
 from typing import Dict, Optional
-from app.services.trade_lifecycle_manager import ActiveTradeContext 
+from app.services.trade_lifecycle_manager import ActiveTradeContext
 from app.models.trade import VirtualTrade, TradeType, TradeStatus, TradeEntry, RiskParams
 
 from app.services.order_execution_service import OrderExecutionService
 from app.services.audit_logger import AuditLogger
 from app.services.ai_validator import AIValidator
 from app.utils.logger import CustomLogger
+
+# Extracted service modules (Phase 4 refactor)
+from app.services.option_chain_manager import OptionChainManager
+from app.services.position_manager import PositionManager
+from app.services.crash_recovery_service import CrashRecoveryService
 
 # Late-day protection constants (IST timezone)
 NO_NEW_ENTRY_AFTER = "15:15"
