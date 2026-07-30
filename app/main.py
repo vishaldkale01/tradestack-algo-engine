@@ -51,7 +51,10 @@ async def start_trading(data: StartTradingRequest):
                     "ENABLE_HS_TOP": False,
                     "ENABLE_DEPTH_GATING": True,
                     "MIN_DEPTH_QTY": 30,
-                    "MAX_SPREAD_WIDTH": 5.0
+                    "MAX_SPREAD_WIDTH": 5.0,
+                    "ENABLE_MARKET_DATA_RECORDER": True,
+                    "RECORDER_OUTPUT_PATH": "data/market_data",
+                    "RECORDER_BUFFER_SIZE": 10000
                 }
             }
         }

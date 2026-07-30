@@ -21,6 +21,8 @@ from app.utils.logger import CustomLogger
 from app.services.option_chain_manager import OptionChainManager
 from app.services.position_manager import PositionManager
 from app.services.crash_recovery_service import CrashRecoveryService
+from app.services.market_data_recorder import AsyncMarketDataRecorder
+from app.analyzer.filters import check_l2_dual_guard
 
 # Late-day protection constants (IST timezone)
 NO_NEW_ENTRY_AFTER = "15:15"
@@ -87,6 +89,10 @@ class UserTrader:
         # Logging Setup
         self.logger = CustomLogger("Trader", debug_enabled=self.config.get("DEBUG_MODE", False))
         self.analyzer.logger.set_debug(self.config.get("DEBUG_MODE", False))
+        
+        # Async Sidecar Market Data Recorder
+        self.recorder = AsyncMarketDataRecorder(self.config, self.user_id)
+        
         self.logger.info(f"Initialized Trader for {user_id} with Target Symbol: {self.target_symbol}")
 
     async def on_market_data(self, message):
@@ -662,6 +668,16 @@ class UserTrader:
                     self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Depth): blocked_by_thin_depth for {strike_label} (Depth: {cumulative_qty} < Min: {min_depth_qty})")
                     return
 
+        # --- Level-2 Dual Guard Filter (Spread < ₹3.50 + Imbalance > +0.15) ---
+        if self.config.get("ENABLE_L2_DUAL_GUARD", False):
+            meta = self.strike_metadata.get(strike_label)
+            if meta:
+                l2_passed, l2_reason = check_l2_dual_guard(meta, self.config, setup_name=signal.get('setup', 'VWAP_BOUNCE'))
+                if not l2_passed:
+                    self.logger.info(f"[ANALYSIS] NEUTRAL | {l2_reason} | setup={signal.get('setup')} | direction={signal.get('signal')}")
+                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (L2 Dual Guard): {l2_reason} for {strike_label}")
+                    return
+
         # 2. Place Broker Order
         base_lots = self.config.get("lots", 1)
         size_multiplier = signal.get("size_multiplier", 1.0)
@@ -768,7 +784,10 @@ class UserTrader:
         print(f"[OK] Trade Initialized (Order {order_id})")
 
     async def _initialize_or_refresh_option_chain(self):
-        """Fetch option chain and populate strike mapping and analyzer context."""
+        """Unified method to fetch option chain, update strikes, and manage WebSocket subscriptions."""
+        if self.access_token.startswith("REPLAY"):
+            return
+
         symbol_index = self.target_symbol
         step = 100 if "Bank" in symbol_index else 50
         
@@ -909,13 +928,18 @@ class UserTrader:
         target_name = self.target_symbol.split("|")[-1] if "|" in self.target_symbol else self.target_symbol
         await self.market_data_service.discover_canonical_keys([target_name])
         
+        # Start Async Sidecar Market Data Recorder (if enabled)
+        loop = asyncio.get_running_loop()
+        self.recorder.start(loop)
+
         # Initialize WebSocket for this user
-        # Pass callback
+        # Pass callback & recorder sidecar tap
         self.ws_client = UpstoxWebSocket(
             self.access_token, 
             self.user_id, 
             self.config,
-            on_data_callback=self.on_market_data
+            on_data_callback=self.on_market_data,
+            recorder=self.recorder
         )
         # After a reconnect, immediately refresh option chain + re-subscribe
         # instead of waiting up to 5 minutes for the next loop cycle
@@ -1011,6 +1035,10 @@ class UserTrader:
         print(f"[STOP] Stopping trading for user {self.user_id}")
         self.is_active = False
         await self.audit_log.log("TRADING_SESSION_STOP")
+        
+        # Gracefully stop Market Data Recorder
+        if hasattr(self, 'recorder') and self.recorder:
+            self.recorder.stop()
         
         # Open-Trade Audit at Shutdown
         if self.active_trade:

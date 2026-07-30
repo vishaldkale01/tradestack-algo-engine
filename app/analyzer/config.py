@@ -57,6 +57,9 @@ DEFAULT_CONFIG: dict = {
     "ENABLE_DEPTH_GATING":  True,
     "MIN_DEPTH_QTY":        30,
     "MAX_SPREAD_WIDTH":     5.0,
+    "ENABLE_L2_DUAL_GUARD": True,
+    "MAX_L2_SPREAD":        3.50,
+    "MIN_L2_BID_IMBALANCE": 0.15,
 }
 
 

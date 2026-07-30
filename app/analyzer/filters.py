@@ -175,3 +175,63 @@ def apply_filters(
             return "NEUTRAL", "Multi-Timeframe: 15m HTF Trend is Bullish"
 
     return signal, rejection_reason
+
+
+def check_l2_dual_guard(
+    strike_meta: Dict[str, Any],
+    config: Dict[str, Any],
+    setup_name: str = "VWAP_BOUNCE"
+) -> Tuple[bool, str]:
+    """
+    Level-2 Dual Guard Filter for VWAP_BOUNCE and high-precision scalp setups.
+    Checks:
+      1. Option Spread <= MAX_L2_SPREAD (Default <= ₹3.50)
+      2. Bid/Ask Imbalance >= MIN_L2_BID_IMBALANCE (Default >= +0.15)
+    Returns: Tuple of (is_passed: bool, reason: str)
+    """
+    enable_l2_guard = config.get("ENABLE_L2_DUAL_GUARD", False)
+    if not enable_l2_guard:
+        return True, "PASSED: L2 Dual Guard Disabled"
+
+    # Evaluate for specified setup (Default VWAP_BOUNCE)
+    target_setups = config.get("L2_DUAL_GUARD_SETUPS", ["VWAP_BOUNCE"])
+    if setup_name not in target_setups:
+        return True, f"PASSED: L2 Dual Guard Not Applicable to {setup_name}"
+
+    if not strike_meta or not isinstance(strike_meta, dict):
+        return False, "BLOCKED: Level-2 Metadata Missing"
+
+    # Extract Bid/Ask Quotes
+    quotes = strike_meta.get("quotes") or strike_meta.get("bidAskQuote", [])
+    if not quotes or len(quotes) == 0:
+        return False, "BLOCKED: Level-2 Quotes Array Empty"
+
+    top_quote = quotes[0]
+    best_bid = float(top_quote.get("bp", 0.0))
+    best_ask = float(top_quote.get("ap", 0.0))
+
+    if best_bid <= 0 or best_ask <= 0:
+        return False, "BLOCKED: Invalid Best Bid/Ask Price"
+
+    # 1. Option Spread Width Gate
+    spread = best_ask - best_bid
+    max_allowed_spread = float(config.get("MAX_L2_SPREAD", 3.50))
+    if spread > max_allowed_spread:
+        return False, f"BLOCKED by L2 Dual Guard: Option Spread ₹{spread:.2f} exceeds Max ₹{max_allowed_spread:.2f}"
+
+    # 2. Bid/Ask Imbalance Gate (Top-5 Depth)
+    total_bid_qty = sum(float(q.get("bq", 0)) for q in quotes[:5])
+    total_ask_qty = sum(float(q.get("aq", 0)) for q in quotes[:5])
+
+    total_depth = total_bid_qty + total_ask_qty
+    if total_depth <= 0:
+        return False, "BLOCKED by L2 Dual Guard: Total Depth Qty is 0"
+
+    bid_imbalance = (total_bid_qty - total_ask_qty) / total_depth
+    min_allowed_imbalance = float(config.get("MIN_L2_BID_IMBALANCE", 0.15))
+
+    if bid_imbalance < min_allowed_imbalance:
+        return False, f"BLOCKED by L2 Dual Guard: Bid Imbalance {bid_imbalance:+.2f} below Min {min_allowed_imbalance:+.2f}"
+
+    return True, f"PASSED L2 Dual Guard (Spread: ₹{spread:.2f}, Imbalance: {bid_imbalance:+.2f})"
+
