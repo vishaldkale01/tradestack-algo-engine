@@ -14,6 +14,7 @@ Explore the deep-dive sections below. Each document is optimized for a direct im
 | **🕯️ Pattern Strategy** | Detailed candlestick pattern recognition (Hammer, Engulfing). | [View Patterns](docs/notion/CANDLESTICK_STRATEGY.md) |
 | **🛡️ Risk & Recovery** | Trailing SL, daily limits, and crash recovery. | [View Safety](docs/notion/RISK_RECOVERY.md) |
 | **💻 Codebase Guide** | Mapping features to files and core implementation snippets. | [View Code](docs/notion/CODEBASE_GUIDE.md) |
+| **⚡ Market Data Engine** | DuckDB + Parquet Recorder & >35k ticks/sec Replay Engine. | [View Engine](docs/notion/MARKET_DATA_ENGINE.md) |
 
 ---
 

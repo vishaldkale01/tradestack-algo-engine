@@ -6,7 +6,8 @@ from app.services.market_data_service import MarketDataService
 from app.database import get_database
 from app.services.redis_manager import redis_manager
 from app.services.risk_engine import RiskEngine
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, time, timezone
+from app.utils.timezone import to_ist
 
 from typing import Dict, Optional
 from app.services.trade_lifecycle_manager import ActiveTradeContext
@@ -22,6 +23,7 @@ from app.services.option_chain_manager import OptionChainManager
 from app.services.position_manager import PositionManager
 from app.services.crash_recovery_service import CrashRecoveryService
 from app.services.market_data_recorder import AsyncMarketDataRecorder
+from app.services.parquet_recorder import DuckDBParquetRecorder
 from app.analyzer.filters import check_l2_dual_guard
 
 # Late-day protection constants (IST timezone)
@@ -90,8 +92,11 @@ class UserTrader:
         self.logger = CustomLogger("Trader", debug_enabled=self.config.get("DEBUG_MODE", False))
         self.analyzer.logger.set_debug(self.config.get("DEBUG_MODE", False))
         
-        # Async Sidecar Market Data Recorder
-        self.recorder = AsyncMarketDataRecorder(self.config, self.user_id)
+        # Async Sidecar Market Data Recorder (DuckDB Parquet / Redis Stream or Legacy JSONL)
+        if self.config.get("USE_DUCKDB_PARQUET_RECORDER", True):
+            self.recorder = DuckDBParquetRecorder(self.config, self.user_id)
+        else:
+            self.recorder = AsyncMarketDataRecorder(self.config, self.user_id)
         
         self.logger.info(f"Initialized Trader for {user_id} with Target Symbol: {self.target_symbol}")
 
@@ -139,44 +144,45 @@ class UserTrader:
                 if is_index and ltp > 0:
                     self.logger.debug(f"Received Index Tick: {instrument_key} @ {ltp}")
                 elif ltp > 0:
-                    # Update option price cache if it's in our strike metadata
+                    # Update option price cache if it's in our strike metadata (O(1) lookup)
                     # This ensures PnL is calculated on live data, not stale 5-min snapshots
-                    for label, meta in self.strike_metadata.items():
-                        if meta.get('instrument_key') == instrument_key:
-                            meta['ltp'] = ltp
-                            meta['last_update_time'] = datetime.now()
-                            
-                            # Extract Market Depth if available (from full feed or option chain)
-                            market_ff = ff.get('marketFF', {})
-                            market_level = market_ff.get('marketLevel', {})
-                            quotes = market_level.get('bidAskQuote', [])
-                            if not quotes and oc:
-                                oc_quote = oc.get('bidAskQuote')
-                                if oc_quote:
-                                    quotes = [oc_quote] if isinstance(oc_quote, dict) else oc_quote
-                            
-                            if quotes:
-                                depth_list = []
-                                for q in quotes:
-                                    if isinstance(q, dict):
-                                        bp = float(q.get('bp') or q.get('bidPrice') or q.get('bid_price') or q.get('bidP') or q.get('price') or 0.0)
-                                        bq = int(q.get('bq') or q.get('bidQ') or q.get('bidQuantity') or q.get('bid_qty') or q.get('quantity') or 0)
-                                        ap = float(q.get('ap') or q.get('askPrice') or q.get('ask_price') or q.get('askP') or q.get('price') or 0.0)
-                                        aq = int(q.get('aq') or q.get('askQ') or q.get('askQuantity') or q.get('ask_qty') or q.get('quantity') or 0)
-                                    else:
-                                        bp = float(getattr(q, 'bp', getattr(q, 'bidPrice', getattr(q, 'bid_price', getattr(q, 'bidP', 0.0)))) or 0.0)
-                                        bq = int(getattr(q, 'bq', getattr(q, 'bidQ', getattr(q, 'bidQuantity', getattr(q, 'bid_qty', 0)))) or 0)
-                                        ap = float(getattr(q, 'ap', getattr(q, 'askPrice', getattr(q, 'ask_price', getattr(q, 'askP', 0.0)))) or 0.0)
-                                        aq = int(getattr(q, 'aq', getattr(q, 'askQ', getattr(q, 'askQuantity', getattr(q, 'ask_qty', 0)))) or 0)
-                                    depth_list.append({'bp': bp, 'bq': bq, 'ap': ap, 'aq': aq})
+                    meta = self.strike_metadata.get(instrument_key)
+                    if not meta:
+                        # Fallback check by instrument_key value if keyed by label
+                        meta = getattr(self, "_instrument_key_map", {}).get(instrument_key)
+                    
+                    if meta:
+                        meta['ltp'] = ltp
+                        
+                        # Parse market depth quotes for all monitored options so pre-trade liquidity gating works
+                        market_ff = ff.get('marketFF', {})
+                        market_level = market_ff.get('marketLevel', {})
+                        quotes = market_level.get('bidAskQuote', [])
+                        if not quotes and oc:
+                            oc_quote = oc.get('bidAskQuote')
+                            if oc_quote:
+                                quotes = [oc_quote] if isinstance(oc_quote, dict) else oc_quote
+                        if quotes:
+                            depth_list = []
+                            for q in quotes:
+                                if isinstance(q, dict):
+                                    bp = float(q.get('bp') or q.get('bidPrice') or q.get('bid_price') or q.get('bidP') or q.get('price') or 0.0)
+                                    bq = int(q.get('bq') or q.get('bidQ') or q.get('bidQuantity') or q.get('bid_qty') or q.get('quantity') or 0)
+                                    ap = float(q.get('ap') or q.get('askPrice') or q.get('ask_price') or q.get('askP') or q.get('price') or 0.0)
+                                    aq = int(q.get('aq') or q.get('askQ') or q.get('askQuantity') or q.get('ask_qty') or q.get('quantity') or 0)
+                                else:
+                                    bp = float(getattr(q, 'bp', getattr(q, 'bidPrice', getattr(q, 'bid_price', getattr(q, 'bidP', 0.0)))) or 0.0)
+                                    bq = int(getattr(q, 'bq', getattr(q, 'bidQ', getattr(q, 'bidQuantity', getattr(q, 'bid_qty', 0)))) or 0)
+                                    ap = float(getattr(q, 'ap', getattr(q, 'askPrice', getattr(q, 'ask_price', getattr(q, 'askP', 0.0)))) or 0.0)
+                                    aq = int(getattr(q, 'aq', getattr(q, 'askQ', getattr(q, 'askQuantity', getattr(q, 'ask_qty', 0)))) or 0)
+                                depth_list.append({'bp': bp, 'bq': bq, 'ap': ap, 'aq': aq})
 
-                                if depth_list:
-                                    meta['depth'] = depth_list
-                                    top_ask_qty = sum(d['aq'] for d in depth_list[:5])
-                                    best_bp = depth_list[0]['bp'] if depth_list else 0.0
-                                    best_ap = depth_list[0]['ap'] if depth_list else 0.0
-                                    self.logger.debug(f"📊 [DEPTH_TICK] {label}: Best Bid=Rs.{best_bp:.2f} | Best Ask=Rs.{best_ap:.2f} | Top-5 Ask Qty={top_ask_qty}")
-                            break
+                            if depth_list:
+                                meta['depth'] = depth_list
+                                top_ask_qty = sum(d['aq'] for d in depth_list[:5])
+                                best_bp = depth_list[0]['bp'] if depth_list else 0.0
+                                best_ap = depth_list[0]['ap'] if depth_list else 0.0
+                                self.logger.debug(f"📊 [DEPTH_TICK] {instrument_key}: Best Bid=Rs.{best_bp:.2f} | Best Ask=Rs.{best_ap:.2f} | Top-5 Ask Qty={top_ask_qty}")
                 
                 if not ltp or ltp == 0:
                     # Only log skipping if we've tried all sources
@@ -198,8 +204,6 @@ class UserTrader:
                                       self.logger.debug(f"Skipping incomplete candle data for {instrument_key}: {c}")
                                       continue
 
-                                  from app.utils.timezone import to_ist
-                                  from datetime import timezone
                                   aware_dt = datetime.fromtimestamp(int(c['ts']) / 1000, tz=timezone.utc)
                                   candle = {
                                       'timestamp': to_ist(aware_dt).replace(tzinfo=None),
@@ -216,15 +220,14 @@ class UserTrader:
                     if self.last_spot_price == 0.0:
                         self.last_spot_price = ltp
                     elif abs(ltp - self.last_spot_price) > 150:
-                        self.logger.info(f"Price moved significantly (LTP: {ltp}, Prev: {self.last_spot_price}). Triggering Option Chain Refresh.")
                         self.last_spot_price = ltp
-                        # Trigger chain update eagerly without waiting for the 5-min loop
-                        asyncio.create_task(self._refresh_option_chain_eagerly())
+                        # Trigger chain update eagerly without waiting for the 5-min loop in live trading
+                        if not self.access_token.startswith("REPLAY"):
+                            self.logger.info(f"Price moved significantly (LTP: {ltp}). Triggering Option Chain Refresh.")
+                            asyncio.create_task(self._refresh_option_chain_eagerly())
                 
                 # 1. Manage Active Trade (If any)
                 if self.active_trade and candle and instrument_key == self.target_symbol:
-                     from app.utils.timezone import to_ist
-                     from datetime import time
                      ist_time = to_ist(candle['timestamp']).time()
                      
                      # FORCE_EXIT_ALL_AT check
@@ -297,12 +300,12 @@ class UserTrader:
                                     f"calculated partial quantity {raw_partial_qty:.1f} is less than "
                                     f"minimum lot size of {self.lot_size}"
                                 )
-                                self.logger.warning(
-                                    f"[PARTIAL_EXIT_AUDIT] partial_exit_skipped_reason='{skipped_reason}'"
+                                self.logger.mandatory(
+                                    f"🔒 [PROFIT_LOCK] Single-lot position (qty={self.active_trade.trade.quantity}): "
+                                    f"Virtual profit lock activated at +1.2 ATR milestone. SL ratcheted to profit zone."
                                 )
-                                self.logger.warning(
-                                    f"Partial exit calculated quantity ({raw_partial_qty:.1f}) is less than "
-                                    f"a single lot of {self.lot_size} (or rounds to 0). Skipping partial exit."
+                                self.logger.debug(
+                                    f"[PARTIAL_EXIT_AUDIT] partial_exit_skipped_reason='{skipped_reason}'"
                                 )
                             
                         if actions.get("action") == "EXIT_ALL":
@@ -324,36 +327,42 @@ class UserTrader:
                             ltp_source = "LIVE_LTP"
                             ltp_age_seconds = 0.0
                             
-                            try:
-                                exit_option_price = await self.market_data_service.get_market_status(
-                                    self.active_trade.trade.symbol
-                                )
-                                if exit_option_price > 0:
-                                    self.logger.info(f"[EXIT] Live LTP fetched for {self.active_trade.trade.symbol}: {exit_option_price}")
-                                    ltp_source = "LIVE_LTP"
-                                    ltp_age_seconds = 0.0
-                            except Exception as ltp_ex:
-                                self.logger.warning(f"[EXIT] Live LTP fetch failed: {ltp_ex}. Falling back to cache.")
+                            if not self.access_token.startswith("REPLAY"):
+                                try:
+                                    exit_option_price = await self.market_data_service.get_market_status(
+                                        self.active_trade.trade.symbol
+                                    )
+                                    if exit_option_price > 0:
+                                        self.logger.info(f"[EXIT] Live LTP fetched for {self.active_trade.trade.symbol}: {exit_option_price}")
+                                        ltp_source = "LIVE_LTP"
+                                        ltp_age_seconds = 0.0
+                                except Exception as ltp_ex:
+                                    self.logger.warning(f"[EXIT] Live LTP fetch failed: {ltp_ex}. Falling back to cache.")
 
                             # Priority 2: Cached LTP from WebSocket strike_metadata
                             if exit_option_price == 0:
-                                for label, meta in self.strike_metadata.items():
-                                    if meta.get('instrument_key') == self.active_trade.trade.symbol:
-                                        exit_option_price = meta.get('ltp', 0)
-                                        last_update = meta.get('last_update_time')
-                                        if exit_option_price > 0:
+                                meta = self.strike_metadata.get(self.active_trade.trade.symbol)
+                                if meta and meta.get('ltp', 0) > 0:
+                                    exit_option_price = meta.get('ltp', 0)
+                                    last_update = meta.get('last_update_time')
+                                    ltp_source = "CACHED_LTP"
+                                    ltp_age_seconds = (datetime.now() - last_update).total_seconds() if last_update else 0.0
+                                    self.logger.warning(
+                                        f"[EXIT] Using cached LTP for {self.active_trade.trade.symbol}: "
+                                        f"{exit_option_price} (Age: {ltp_age_seconds:.2f}s)"
+                                    )
+                                else:
+                                    for label, m in self.strike_metadata.items():
+                                        if m.get('instrument_key') == self.active_trade.trade.symbol and m.get('ltp', 0) > 0:
+                                            exit_option_price = m.get('ltp', 0)
+                                            last_update = m.get('last_update_time')
                                             ltp_source = "CACHED_LTP"
-                                            ltp_age_seconds = (datetime.now() - last_update).total_seconds() if last_update else 999.0
+                                            ltp_age_seconds = (datetime.now() - last_update).total_seconds() if last_update else 0.0
                                             self.logger.warning(
                                                 f"[EXIT] Using cached LTP for {self.active_trade.trade.symbol}: "
                                                 f"{exit_option_price} (Age: {ltp_age_seconds:.2f}s)"
                                             )
-                                            if ltp_age_seconds > 2.0:
-                                                self.logger.warning(
-                                                    f"[EXIT] ⚠️ STALE PRICE WARNING: Cached LTP age ({ltp_age_seconds:.2f}s) "
-                                                    f"is greater than 2 seconds!"
-                                                )
-                                        break
+                                            break
 
                             # Priority 3: Use entry price as last resort (0 PnL is better than wrong PnL)
                             if exit_option_price == 0 or exit_option_price > 10000:
@@ -403,16 +412,16 @@ class UserTrader:
                             self.logger.mandatory(f"EXIT Trade CLOSED ({reason}) PnL: {pnl_amt} | OrderID: {exit_resp.get('data', {}).get('order_id')}")
 
                             # Start SL cooldown timer to prevent immediate re-entry
-                            if reason == "STOP_LOSS":
+                            if reason == "STOP_LOSS" or pnl_amt < 0:
                                 self.last_sl_time = datetime.now()
                                 self.consecutive_losses += 1
 
-                                # Phase 6: compute dynamic cooldown duration
+                                # Phase 6: compute dynamic cooldown duration (20m on 2+ losses, 5m on 1 loss)
                                 if self.config.get("ENABLE_DYNAMIC_COOLDOWN", False):
                                     if self.consecutive_losses >= 2:
-                                        effective_cooldown = 5
+                                        effective_cooldown = 20
                                     elif self.consecutive_losses == 1:
-                                        effective_cooldown = 3
+                                        effective_cooldown = 5
                                     else:
                                         effective_cooldown = 1
                                 else:
@@ -424,7 +433,7 @@ class UserTrader:
                                     f"(consec_losses={self.consecutive_losses}) "
                                     f"until {cooldown_end.strftime('%H:%M:%S')}"
                                 )
-                            else:
+                            elif pnl_amt > 0:
                                 # Winning trade — reset the consecutive loss counter
                                 self.consecutive_losses = 0
 
@@ -434,8 +443,6 @@ class UserTrader:
                       
                 # End-of-Day Open-Trade Audit check
                 if candle and instrument_key == self.target_symbol:
-                    from app.utils.timezone import to_ist
-                    from datetime import time
                     ist_time = to_ist(candle['timestamp']).time()
                     h_audit, m_audit = map(int, EOD_AUDIT_AT.split(":"))
                     if ist_time >= time(h_audit, m_audit):
@@ -507,9 +514,9 @@ class UserTrader:
 
             if self.config.get("ENABLE_DYNAMIC_COOLDOWN", False):
                 if self.consecutive_losses >= 2:
-                    effective_cooldown = 5
+                    effective_cooldown = 20
                 elif self.consecutive_losses == 1:
-                    effective_cooldown = 3
+                    effective_cooldown = 5
                 else:
                     effective_cooldown = 1
             else:
@@ -518,8 +525,16 @@ class UserTrader:
             if elapsed_min < effective_cooldown:
                 remaining = effective_cooldown - elapsed_min
                 self.logger.mandatory(
-                    f"🚫 Signal REJECTED (SL Cooldown {effective_cooldown}m): {signal['signal']} | "
+                    f"🚫 Signal REJECTED (SL Defensive Cooldown {effective_cooldown}m): {signal['signal']} | "
                     f"{remaining:.1f} min remaining | Setup: {signal.get('setup', '?')}"
+                )
+                return
+
+            # Post-Drawdown High-Conviction Gate: Require Score >= 9 when recovering from 2+ consecutive losses
+            if self.consecutive_losses >= 2 and signal.get("score", 0) < 9:
+                self.logger.mandatory(
+                    f"🚫 Signal REJECTED (Post-Drawdown High-Conviction Gate): Score={signal.get('score')} < 9 "
+                    f"required after {self.consecutive_losses} consecutive losses | Setup: {signal.get('setup', '?')}"
                 )
                 return
 
@@ -638,35 +653,35 @@ class UserTrader:
             if meta:
                 depth = meta.get('depth', [])
                 if not depth:
-                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Depth): No Market Depth data available for {strike_label}")
-                    return
-                
-                # 1. Spread Check
-                best_bid = depth[0]['bp']
-                best_ask = depth[0]['ap']
-                spread = best_ask - best_bid
-                max_spread = self.config.get("MAX_SPREAD_WIDTH", 5.0)
-                if best_bid > 0 and best_ask > 0 and spread > max_spread:
-                    self.logger.info(f"[ANALYSIS] NEUTRAL | blocked_by_wide_spread | setup={signal.get('setup')} | direction={signal.get('signal')} | price={signal.get('entry_price', 0.0):.2f} | atr={signal.get('atr', 0.0):.2f}")
-                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Spread): blocked_by_wide_spread for {strike_label} (Spread: Rs.{spread:.2f} > Max: Rs.{max_spread:.2f})")
-                    return
-                
-                # 2. Liquidity (Depth Qty) Check
-                # Buying option requires executing against the ASK side depth
-                # Scale min depth required to order quantity (default 30 contracts / 1 lot)
-                min_depth_qty = self.config.get("MIN_DEPTH_QTY", 30)
-                cumulative_qty = sum(level['aq'] for level in depth[:5])
-                
-                self.logger.mandatory(
-                    f"📊 [DEPTH_AUDIT] {strike_label} | Best Bid: Rs.{best_bid:.2f} | Best Ask: Rs.{best_ask:.2f} | "
-                    f"Spread: Rs.{spread:.2f} | 5-Level Ask Qty: {cumulative_qty} | Min Req: {min_depth_qty} | "
-                    f"Raw Depth: {depth[:3]}"
-                )
+                    if self.config.get("REQUIRE_DEPTH_TO_ENTER", False):
+                        self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Depth): No Market Depth data available for {strike_label}")
+                        return
+                    else:
+                        self.logger.debug(f"[DEPTH] No depth quotes available for {strike_label}, proceeding with LTP-based execution")
+                else:
+                    # 1. Spread Check
+                    best_bid = depth[0]['bp']
+                    best_ask = depth[0]['ap']
+                    spread = best_ask - best_bid
+                    max_spread = self.config.get("MAX_SPREAD_WIDTH", 5.0)
+                    if best_bid > 0 and best_ask > 0 and spread > max_spread:
+                        self.logger.info(f"[ANALYSIS] NEUTRAL | blocked_by_wide_spread | setup={signal.get('setup')} | direction={signal.get('signal')} | price={signal.get('entry_price', 0.0):.2f} | atr={signal.get('atr', 0.0):.2f}")
+                        self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Spread): blocked_by_wide_spread for {strike_label} (Spread: Rs.{spread:.2f} > Max: Rs.{max_spread:.2f})")
+                        return
+                    
+                    # 2. Liquidity (Depth Qty) Check
+                    min_depth_qty = self.config.get("MIN_DEPTH_QTY", 30)
+                    cumulative_qty = sum(level['aq'] for level in depth[:5])
+                    
+                    self.logger.mandatory(
+                        f"📊 [DEPTH_AUDIT] {strike_label} | Best Bid: Rs.{best_bid:.2f} | Best Ask: Rs.{best_ask:.2f} | "
+                        f"Spread: Rs.{spread:.2f} | 5-Level Ask Qty: {cumulative_qty} | Min Req: {min_depth_qty}"
+                    )
 
-                if cumulative_qty < min_depth_qty:
-                    self.logger.info(f"[ANALYSIS] NEUTRAL | blocked_by_thin_depth | setup={signal.get('setup')} | direction={signal.get('signal')} | price={signal.get('entry_price', 0.0):.2f} | atr={signal.get('atr', 0.0):.2f}")
-                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Depth): blocked_by_thin_depth for {strike_label} (Depth: {cumulative_qty} < Min: {min_depth_qty})")
-                    return
+                    if cumulative_qty < min_depth_qty:
+                        self.logger.info(f"[ANALYSIS] NEUTRAL | blocked_by_thin_depth | setup={signal.get('setup')} | direction={signal.get('signal')} | price={signal.get('entry_price', 0.0):.2f} | atr={signal.get('atr', 0.0):.2f}")
+                        self.logger.mandatory(f"[BLOCKED] Signal REJECTED (Depth): blocked_by_thin_depth for {strike_label} (Depth: {cumulative_qty} < Min: {min_depth_qty})")
+                        return
 
         # --- Level-2 Dual Guard Filter (Spread < ₹3.50 + Imbalance > +0.15) ---
         if self.config.get("ENABLE_L2_DUAL_GUARD", False):

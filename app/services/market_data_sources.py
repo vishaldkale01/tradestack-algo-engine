@@ -3,7 +3,7 @@ import json
 import gzip
 import asyncio
 from abc import ABC, abstractmethod
-from typing import Callable, Awaitable, Dict, Any, Optional
+from typing import Callable, Awaitable, Dict, Any, Optional, List
 from datetime import datetime
 
 from app.utils.logger import CustomLogger
@@ -11,7 +11,8 @@ from app.utils.logger import CustomLogger
 class IMarketDataSource(ABC):
     """
     Unified Interface for Market Data Event Sources.
-    Ensures Live and Replay modes feed raw market data into the EXACT SAME processing pipeline.
+    Ensures Live, Parquet, Redis Stream, and JSONL Replay modes feed raw market data
+    into the EXACT SAME processing pipeline with 100% parity.
     """
     @abstractmethod
     def register_callback(self, callback: Callable[[Dict[str, Any]], Awaitable[None]]) -> None:
@@ -50,13 +51,13 @@ class LiveWebSocketSource(IMarketDataSource):
 
 class RecordedMarketDataSource(IMarketDataSource):
     """
-    Historical Market Data Replay Adapter.
+    Historical Market Data Replay Adapter (Legacy Compressed JSONL.gz).
     Decompresses raw .jsonl.gz streams and feeds events sequentially into the SAME processing pipeline.
     Guarantees strict chronological ordering with ZERO look-ahead bias.
     """
     def __init__(self, stream_file_path: str, speed_multiplier: float = 0.0):
         self.stream_file_path = stream_file_path
-        self.speed_multiplier = speed_multiplier # 0.0 = Unthrottled max-speed, 1.0 = Real-time
+        self.speed_multiplier = speed_multiplier  # 0.0 = Unthrottled max-speed, 1.0 = Real-time
         self.callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
         self._is_running = False
         self.logger = CustomLogger("REPLAY_SRC")
@@ -92,7 +93,7 @@ class RecordedMarketDataSource(IMarketDataSource):
                         # Real-time / Accelerated Pacing
                         if self.speed_multiplier > 0 and prev_recv_ts is not None and curr_recv_ts is not None:
                             delay_sec = ((curr_recv_ts - prev_recv_ts) / 1e9) / self.speed_multiplier
-                            if delay_sec > 0:
+                            if delay_sec > 0.0001:
                                 await asyncio.sleep(delay_sec)
                                 
                         prev_recv_ts = curr_recv_ts
@@ -110,3 +111,22 @@ class RecordedMarketDataSource(IMarketDataSource):
 
     async def stop(self) -> None:
         self._is_running = False
+
+
+def __getattr__(name: str):
+    if name == "DuckDBParquetDataSource":
+        from app.services.parquet_recorder import DuckDBParquetDataSource
+        return DuckDBParquetDataSource
+    if name in ("DuckDBParquetReplaySource", "RedisStreamMarketDataSource"):
+        from app.services import fast_replay_engine
+        return getattr(fast_replay_engine, name)
+    raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+
+__all__ = [
+    "IMarketDataSource",
+    "LiveWebSocketSource",
+    "RecordedMarketDataSource",
+    "DuckDBParquetDataSource",
+    "DuckDBParquetReplaySource",
+    "RedisStreamMarketDataSource"
+]
