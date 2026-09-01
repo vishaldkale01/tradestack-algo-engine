@@ -51,12 +51,14 @@ def check_double_top_bottom(candles: List[Dict[str, Any]]) -> Tuple[bool, bool]:
             neckline_val = min(lows[ph1_idx:ph2_idx + 1])
 
             # Valid zones:
-            # 1. Resistance Rebound: close is close to resistance (within 0.5% below it)
+            # 1. Resistance Rebound: close is near resistance AND showing confirmed bearish rejection
             is_near_resistance = resistance_val * 0.995 <= current_close <= resistance_val * 1.002
-            # 2. Neckline Breakdown: close is breaking or retesting neckline (within 0.3% range)
-            is_neckline_breakdown = neckline_val * 0.997 <= current_close <= neckline_val * 1.002
+            has_bearish_confirmation = (current_close < recent[-1]['open']) or (current_close < closes[-2])
+            
+            # 2. Neckline Breakdown: close is breaking below neckline
+            is_neckline_breakdown = current_close <= neckline_val * 1.001 and (current_close < recent[-1]['open'])
 
-            if is_near_resistance or is_neckline_breakdown:
+            if (is_near_resistance and has_bearish_confirmation) or is_neckline_breakdown:
                 is_double_top = True
 
     if len(pivot_lows_idx) >= 2:
@@ -72,12 +74,14 @@ def check_double_top_bottom(candles: List[Dict[str, Any]]) -> Tuple[bool, bool]:
             neckline_val = max(highs[pl1_idx:pl2_idx + 1])
 
             # Valid zones:
-            # 1. Support Rebound: close is close to support (within 0.5% above it)
+            # 1. Support Rebound: close is near support AND showing confirmed bullish rejection
             is_near_support = support_val * 0.998 <= current_close <= support_val * 1.005
-            # 2. Neckline Breakout: close is breaking or retesting neckline (within 0.3% range)
-            is_neckline_breakout = neckline_val * 0.998 <= current_close <= neckline_val * 1.003
+            has_bullish_confirmation = (current_close > recent[-1]['open']) or (current_close > closes[-2])
+            
+            # 2. Neckline Breakout: close is breaking above neckline
+            is_neckline_breakout = current_close >= neckline_val * 0.999 and (current_close > recent[-1]['open'])
 
-            if is_near_support or is_neckline_breakout:
+            if (is_near_support and has_bullish_confirmation) or is_neckline_breakout:
                 is_double_bottom = True
 
     return is_double_top, is_double_bottom

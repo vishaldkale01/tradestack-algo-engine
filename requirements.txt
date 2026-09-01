@@ -14,3 +14,5 @@ uvicorn
 scipy
 google-genai
 websocket-client
+duckdb
+pyarrow

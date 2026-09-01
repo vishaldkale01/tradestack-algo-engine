@@ -18,7 +18,7 @@ async def connect_to_mongo():
     database_name = os.getenv("DATABASE_NAME", "upstox_trading")
     
     try:
-        _client = AsyncIOMotorClient(mongodb_uri)
+        _client = AsyncIOMotorClient(mongodb_uri, serverSelectionTimeoutMS=2000)
         _database = _client[database_name]
         
         # Test connection
