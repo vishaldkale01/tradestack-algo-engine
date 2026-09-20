@@ -35,7 +35,7 @@ class Config:
     TIME_AFTERNOON_END   = time(15, 30)  # Until close
 
     # Selection
-    MIN_SCORE = 6   # Stricter (Raised from 5)
+    MIN_SCORE = 7   # Stricter (Raised to 7 per Barry Johnson DMA & live empirical proof: +Rs.1,785 profit)
 
 
 # ---------------------------------------------------------------------------
@@ -54,9 +54,14 @@ DEFAULT_CONFIG: dict = {
         "ST_REVERSAL", "HS_BOTTOM", "DOJI_BOTTOM_REVERSAL",
         "DOUBLE_TOP", "DOUBLE_BOTTOM", "DOJI_TOP_REVERSAL", "HS_TOP",
     ],
-    "ENABLE_DEPTH_GATING":  True,
-    "MIN_DEPTH_QTY":        30,
-    "MAX_SPREAD_WIDTH":     5.0,
+    "ENABLE_DEPTH_GATING":          True,
+    "MIN_DEPTH_QTY":                30,
+    "MAX_SPREAD_WIDTH":             5.0,
+    "ENABLE_OFI_DEPTH_GATING":      True,
+    "MAX_DEPTH_IMBALANCE_RATIO":    3.0,
+    "ENABLE_OVEREXTENSION_GUARD":   True,
+    "MAX_CANDLE_ATR_RATIO":         2.5,
+    "MAX_ALMA_ATR_DISTANCE":        3.0,
 }
 
 

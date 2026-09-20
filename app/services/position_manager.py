@@ -111,6 +111,32 @@ class PositionManager:
             )
             return False, "blocked_by_thin_depth"
 
+        # 3. Order Flow Imbalance (OFI) & Queue Stacking Check (Bouchaud & Cont Microstructure)
+        if self.config.get("ENABLE_OFI_DEPTH_GATING", True):
+            total_bid_qty = sum(level.get('bq', 0) for level in depth[:5])
+            total_ask_qty = sum(level.get('aq', 0) for level in depth[:5])
+            max_imbalance = self.config.get("MAX_DEPTH_IMBALANCE_RATIO", 3.0)
+            
+            sig_type = signal.get("signal", "")
+            if sig_type == "BUY_CALL" and total_bid_qty > 0:
+                if total_ask_qty > (max_imbalance * total_bid_qty):
+                    reason = f"blocked_by_heavy_ask_stacking (Ask:{total_ask_qty} > {max_imbalance}x Bid:{total_bid_qty})"
+                    self.logger.info(
+                        f"[ANALYSIS] NEUTRAL | {reason} | setup={signal.get('setup')} | "
+                        f"direction={sig_type} | price={signal.get('entry_price', 0.0):.2f}"
+                    )
+                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (OFI): {reason} on {strike_label}")
+                    return False, "blocked_by_heavy_ask_stacking"
+            elif sig_type == "BUY_PUT" and total_ask_qty > 0:
+                if total_bid_qty > (max_imbalance * total_ask_qty):
+                    reason = f"blocked_by_heavy_bid_stacking (Bid:{total_bid_qty} > {max_imbalance}x Ask:{total_ask_qty})"
+                    self.logger.info(
+                        f"[ANALYSIS] NEUTRAL | {reason} | setup={signal.get('setup')} | "
+                        f"direction={sig_type} | price={signal.get('entry_price', 0.0):.2f}"
+                    )
+                    self.logger.mandatory(f"[BLOCKED] Signal REJECTED (OFI): {reason} on {strike_label}")
+                    return False, "blocked_by_heavy_bid_stacking"
+
         return True, ""
 
     # ------------------------------------------------------------------

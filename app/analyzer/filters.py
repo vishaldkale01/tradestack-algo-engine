@@ -160,18 +160,45 @@ def apply_filters(
                 logger.mandatory(f"[EXHAUSTION-BLOCK] BUY_CALL rejected: {rejection_reason}")
                 return "NEUTRAL", rejection_reason
 
-    # 10. Hard 5m Trend Filter
-    if signal == "BUY_CALL" and ctx.tf5_trend == "BEARISH":
-        return "NEUTRAL", "Multi-Timeframe: 5m Trend is Bearish"
-    elif signal == "BUY_PUT" and ctx.tf5_trend == "BULLISH":
-        return "NEUTRAL", "Multi-Timeframe: 5m Trend is Bullish"
+    # 10. Hard 5m Trend Filter (Applied to trend-following strategies; reversal setups exempted)
+    reversal_setups = config.get("REVERSAL_SETUPS_TO_FILTER", [
+        "ST_REVERSAL", "HS_BOTTOM", "DOJI_BOTTOM_REVERSAL", 
+        "DOUBLE_TOP", "DOUBLE_BOTTOM", "DOJI_TOP_REVERSAL", "HS_TOP"
+    ])
+    if setup not in reversal_setups:
+        if signal == "BUY_CALL" and ctx.tf5_trend == "BEARISH":
+            return "NEUTRAL", "Multi-Timeframe: 5m Trend is Bearish"
+        elif signal == "BUY_PUT" and ctx.tf5_trend == "BULLISH":
+            return "NEUTRAL", "Multi-Timeframe: 5m Trend is Bullish"
 
-    # 11. Hard 15m Trend Filter
+    # 11. Hard 15m Trend Filter (Applied to trend-following strategies)
     enable_htf = config.get("ENABLE_HTF_CONFIRMATION", False)
-    if enable_htf:
+    if enable_htf and setup not in reversal_setups:
         if signal == "BUY_CALL" and ctx.tf15_trend == "BEARISH":
             return "NEUTRAL", "Multi-Timeframe: 15m HTF Trend is Bearish"
         elif signal == "BUY_PUT" and ctx.tf15_trend == "BULLISH":
             return "NEUTRAL", "Multi-Timeframe: 15m HTF Trend is Bullish"
+
+    # 12. Transient Price Impact & Over-Extension Guard (Bouchaud et al. Microstructure)
+    enable_overextension_guard = config.get("ENABLE_OVEREXTENSION_GUARD", True)
+    if enable_overextension_guard and ctx.atr > 0 and ctx.last_candle is not None:
+        max_candle_atr = config.get("MAX_CANDLE_ATR_RATIO", 2.5)
+        max_alma_atr = config.get("MAX_ALMA_ATR_DISTANCE", 3.0)
+
+        candle_high = ctx.last_candle.get('high', ctx.current_price)
+        candle_low = ctx.last_candle.get('low', ctx.current_price)
+        last_candle_range = abs(candle_high - candle_low)
+        
+        if last_candle_range > (max_candle_atr * ctx.atr):
+            rejection_reason = f"blocked_by_transient_impact_overextension (Candle range {last_candle_range:.1f} > {max_candle_atr}x ATR {ctx.atr:.1f})"
+            logger.mandatory(f"[MICROSTRUCTURE BLOCK] {signal} rejected: {rejection_reason}")
+            return "NEUTRAL", rejection_reason
+
+        alma_val = getattr(ctx, 'alma9', ctx.current_price)
+        distance_from_alma = abs(ctx.current_price - alma_val)
+        if distance_from_alma > (max_alma_atr * ctx.atr):
+            rejection_reason = f"blocked_by_mean_overextension (Distance {distance_from_alma:.1f} > {max_alma_atr}x ATR {ctx.atr:.1f} from ALMA)"
+            logger.mandatory(f"[MICROSTRUCTURE BLOCK] {signal} rejected: {rejection_reason}")
+            return "NEUTRAL", rejection_reason
 
     return signal, rejection_reason
