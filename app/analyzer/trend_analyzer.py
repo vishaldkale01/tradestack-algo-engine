@@ -151,11 +151,8 @@ class TrendAnalyzer:
         # --- Multi-Timeframe Analysis (5min) ---
         df_5m = self.resample_to_5min(state.candles)
         tf5_trend = "NEUTRAL"
-        if not df_5m.empty and len(df_5m) > 10:
-             ema_series = df_5m.ta.ema(length=21)
-             if isinstance(ema_series, pd.DataFrame):
-                 ema_series = ema_series.iloc[:, 0]
-             df_5m['ema21'] = ema_series
+        if not df_5m.empty and len(df_5m) >= 3:
+             df_5m['ema21'] = df_5m['close'].ewm(span=21, adjust=False).mean()
              last_5m = df_5m.iloc[-1]
              if pd.notna(last_5m['ema21']):
                  if last_5m['close'] > last_5m['ema21']:
@@ -164,21 +161,16 @@ class TrendAnalyzer:
                      tf5_trend = "BEARISH"
 
         # --- Multi-Timeframe Analysis (15min) ---
-        enable_htf = self.config.get("ENABLE_HTF_CONFIRMATION", False)
+        df_15m = self.resample_to_15min(state.candles)
         tf15_trend = "NEUTRAL"
-        if enable_htf:
-            df_15m = self.resample_to_15min(state.candles)
-            if not df_15m.empty and len(df_15m) > 10:
-                 ema_series_15 = df_15m.ta.ema(length=21)
-                 if isinstance(ema_series_15, pd.DataFrame):
-                     ema_series_15 = ema_series_15.iloc[:, 0]
-                 df_15m['ema21'] = ema_series_15
-                 last_15m = df_15m.iloc[-1]
-                 if pd.notna(last_15m['ema21']):
-                     if last_15m['close'] > last_15m['ema21']:
-                         tf15_trend = "BULLISH"
-                     elif last_15m['close'] < last_15m['ema21']:
-                         tf15_trend = "BEARISH"
+        if not df_15m.empty and len(df_15m) >= 3:
+             df_15m['ema21'] = df_15m['close'].ewm(span=21, adjust=False).mean()
+             last_15m = df_15m.iloc[-1]
+             if pd.notna(last_15m['ema21']):
+                 if last_15m['close'] > last_15m['ema21']:
+                     tf15_trend = "BULLISH"
+                 elif last_15m['close'] < last_15m['ema21']:
+                     tf15_trend = "BEARISH"
 
         # --- Indicator Calculation (1min) ---
         df = compute_indicators(candles, Config.ATR_PERIOD)
@@ -320,6 +312,22 @@ class TrendAnalyzer:
                     if res.rejection_reason:
                         rejection_reason = res.rejection_reason
 
+        # --- Rule 2: Trend-Continuation PUT Exception Candidate (Paper / Shadow Rule) ---
+        enable_put_continuation = self.config.get("ENABLE_TREND_CONTINUATION_PUT", True) or self.config.get("ENABLE_TREND_CONTINUATION_PUT_PAPER", True)
+        if signal == "NEUTRAL" and enable_put_continuation:
+            if tf15_trend == "BEARISH" and adx >= 25 and zscore < -2.0:
+                is_bear_candle = (
+                    patterns.get('strong_candle') == "STRONG_BEAR" or 
+                    patterns.get('is_bearish_engulfing') or 
+                    patterns.get('is_shooting_star') or
+                    (last_candle['close'] < last_candle['open'] and current_price < vwap)
+                )
+                if is_bear_candle and is_downtrend:
+                    signal = "BUY_PUT"
+                    setup = "TREND_CONTINUATION_PUT_EXCEPTION"
+                    score = BASE_SCORES.get("TREND_CONTINUATION_PUT_EXCEPTION", 5)
+                    rejection_reason = ""
+
         original_signal = signal
         signal, rejection_reason = apply_filters(ctx, signal, setup, self.config, self.logger)
 
@@ -341,7 +349,11 @@ class TrendAnalyzer:
         self.candle_evaluations.append(eval_dict)
 
         if signal == "NEUTRAL":
-            if rejection_reason in ("blocked_by_vwap_time_window", "blocked_by_reversal_morning_filter"):
+            if rejection_reason in (
+                "blocked_by_vwap_time_window", 
+                "blocked_by_reversal_morning_filter",
+                "REJECTED_BY_COUNTER_TREND_CALL_GUARD"
+            ):
                 return build_neutral_placeholder(ctx, rejection_reason, original_signal, setup, self.logger)
             self.logger.info(f"[ANALYSIS] {symbol}: NEUTRAL | {rejection_reason}")
             state.last_rejection_reason = rejection_reason

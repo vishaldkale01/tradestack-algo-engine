@@ -59,6 +59,13 @@ class MarketState:
     # Reason the last analysis was rejected/neutral
     last_rejection_reason: str = "N/A"
 
+    # Paper trading & Shadow telemetry
+    shadow_decision: Optional[Dict] = None
+    baseline_signal: str = ""
+    baseline_setup: str = ""
+    paper_signal: str = ""
+    rule_applied: str = "NONE"
+
 
 # ---------------------------------------------------------------------------
 # State registry helpers

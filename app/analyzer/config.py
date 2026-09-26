@@ -62,6 +62,12 @@ DEFAULT_CONFIG: dict = {
     "ENABLE_OVEREXTENSION_GUARD":   True,
     "MAX_CANDLE_ATR_RATIO":         2.5,
     "MAX_ALMA_ATR_DISTANCE":        3.0,
+    # --- Paper Trading & Shadow Regime Rules ---
+    "ENABLE_COUNTER_TREND_CALL_GUARD":       True,
+    "ENABLE_TREND_CONTINUATION_PUT":         True,
+    "ENABLE_COUNTER_TREND_CALL_GUARD_PAPER": True,
+    "ENABLE_TREND_CONTINUATION_PUT_PAPER":   True,
+    "ENABLE_SHADOW_LOGGING":                 True,
 }
 
 
@@ -85,6 +91,7 @@ BASE_SCORES: dict = {
     "HS_BOTTOM":            5,
     "DOJI_TOP_REVERSAL":    5,
     "DOJI_BOTTOM_REVERSAL": 5,
+    "TREND_CONTINUATION_PUT_EXCEPTION": 5,
 }
 
 
@@ -114,7 +121,14 @@ REGIME_MODIFIERS: dict = {
     "TREND_CONTINUATION": {
         "TRENDING": 1,
     },
+    "TREND_CONTINUATION_PUT_EXCEPTION": {
+        "RANGE":      -1,
+        "WEAK_TREND":  0,
+        "TRENDING":    2,
+        "PARABOLIC":   2,
+    },
 }
+
 
 
 # ---------------------------------------------------------------------------

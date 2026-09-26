@@ -43,6 +43,13 @@ def apply_filters(
     if signal == "NEUTRAL":
         return signal, ctx.state.last_rejection_reason
 
+    # Initialize baseline / shadow state
+    ctx.state.baseline_signal = signal
+    ctx.state.baseline_setup = setup
+    ctx.state.shadow_decision = None
+    ctx.state.rule_applied = "NONE"
+    ctx.state.paper_signal = signal
+
     rejection_reason = "SIGNAL_GENERATED"
 
     # --- Feature flag config options ---
@@ -91,6 +98,52 @@ def apply_filters(
         if ist_time < allowed_start:
             return "NEUTRAL", "blocked_by_reversal_morning_filter"
 
+    # --- Rule 1: Counter-Trend CALL Guard (Paper / Shadow Rule) ---
+    enable_call_guard = config.get("ENABLE_COUNTER_TREND_CALL_GUARD", True) or config.get("ENABLE_COUNTER_TREND_CALL_GUARD_PAPER", True)
+    enable_shadow = config.get("ENABLE_SHADOW_LOGGING", False)
+    if (enable_call_guard or enable_shadow) and signal == "BUY_CALL" and setup in reversal_setups_list and ctx.tf15_trend == "BEARISH" and ctx.adx >= 30:
+        shadow_decision = {
+            "original_signal": "BUY_CALL",
+            "regime_decision": "REJECT" if enable_call_guard else "SHADOW_LOG",
+            "rule": "RULE_1_CALL_GUARD",
+            "reason": "COUNTER_TREND_CALL",
+            "adx": float(ctx.adx),
+            "zscore": float(ctx.zscore),
+            "tf15_trend": ctx.tf15_trend,
+            "setup": setup
+        }
+        ctx.state.shadow_decision = shadow_decision
+        if enable_call_guard:
+            ctx.state.rule_applied = "RULE_1_CALL_GUARD"
+            logger.mandatory(f"[SHADOW GUARD] Counter-trend BUY_CALL rejected: HTF Bearish + ADX={ctx.adx:.1f} >= 30 | Setup: {setup}")
+            ctx.state.paper_signal = "NEUTRAL"
+            return "NEUTRAL", "REJECTED_BY_COUNTER_TREND_CALL_GUARD"
+
+    # --- Rule 2: Trend Continuation PUT Exception (Paper / Shadow Rule) ---
+    enable_put_continuation = config.get("ENABLE_TREND_CONTINUATION_PUT", True) or config.get("ENABLE_TREND_CONTINUATION_PUT_PAPER", True)
+    is_rule2_put_exception = (
+        (enable_put_continuation or enable_shadow)
+        and signal == "BUY_PUT" 
+        and ctx.tf15_trend == "BEARISH" 
+        and ctx.adx >= 25 
+        and ctx.zscore < -2.0
+    )
+    if is_rule2_put_exception:
+        shadow_decision = {
+            "original_signal": "BUY_PUT",
+            "regime_decision": "ALLOW_EXCEPTION" if enable_put_continuation else "SHADOW_LOG",
+            "rule": "RULE_2_PUT_EXCEPTION",
+            "reason": "TREND_CONTINUATION_PUT_EXCEPTION",
+            "adx": float(ctx.adx),
+            "zscore": float(ctx.zscore),
+            "tf15_trend": ctx.tf15_trend,
+            "setup": setup
+        }
+        ctx.state.shadow_decision = shadow_decision
+        if enable_put_continuation:
+            ctx.state.rule_applied = "RULE_2_PUT_EXCEPTION"
+            logger.mandatory(f"[SHADOW EXCEPTION] Trend-Continuation BUY_PUT allowed: HTF Bearish + ADX={ctx.adx:.1f} >= 25 + Z-Score={ctx.zscore:.2f} < -2.0 | Setup: {setup}")
+
     # 4. Hard Regime Gate for VWAP_BOUNCE
     enable_regime = config.get("ENABLE_REGIME_ENGINE", False)
     enable_vwap_gate = config.get("ENABLE_VWAP_REGIME_GATE", False)
@@ -108,11 +161,12 @@ def apply_filters(
     z_sustained = (len(recent_z) >= 3) and (np.sum(np.abs(recent_z) > 2.0) >= 3)
 
     # 7. Hard Z-Score Blocks
-    if ctx.zscore < -2.5 and signal == "BUY_PUT" and ctx.adx < 25 and not z_sustained:
-        rejection_reason = f"HARD BLOCK: Z-Score Extreme ({ctx.zscore:.2f}) + Weak Trend (ADX={ctx.adx:.1f} < 25) — market is deeply oversold, counter-trend entry risk"
-        logger.mandatory(f"[Z-BLOCK] BUY_PUT rejected: {rejection_reason}")
-        return "NEUTRAL", rejection_reason
-    elif ctx.zscore > 2.5 and signal == "BUY_CALL" and ctx.adx < 25 and not z_sustained:
+    if not (is_rule2_put_exception and enable_put_continuation):
+        if ctx.zscore < -2.5 and signal == "BUY_PUT" and ctx.adx < 25 and not z_sustained:
+            rejection_reason = f"HARD BLOCK: Z-Score Extreme ({ctx.zscore:.2f}) + Weak Trend (ADX={ctx.adx:.1f} < 25) — market is deeply oversold, counter-trend entry risk"
+            logger.mandatory(f"[Z-BLOCK] BUY_PUT rejected: {rejection_reason}")
+            return "NEUTRAL", rejection_reason
+    if ctx.zscore > 2.5 and signal == "BUY_CALL" and ctx.adx < 25 and not z_sustained:
         rejection_reason = f"HARD BLOCK: Z-Score Extreme ({ctx.zscore:.2f}) + Weak Trend (ADX={ctx.adx:.1f} < 25) — market is deeply overbought, counter-trend entry risk"
         logger.mandatory(f"[Z-BLOCK] BUY_CALL rejected: {rejection_reason}")
         return "NEUTRAL", rejection_reason
@@ -201,4 +255,5 @@ def apply_filters(
             logger.mandatory(f"[MICROSTRUCTURE BLOCK] {signal} rejected: {rejection_reason}")
             return "NEUTRAL", rejection_reason
 
+    ctx.state.paper_signal = signal
     return signal, rejection_reason

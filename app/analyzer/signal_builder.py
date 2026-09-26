@@ -20,7 +20,7 @@ def build_neutral_placeholder(
 ) -> Dict[str, Any]:
     """
     Constructs a detailed dictionary representing a neutral state,
-    used for specific time-window blocks in analysis.
+    used for specific time-window blocks and shadow rejections in analysis.
     """
     original_direction = "BUY_CALL" if "CALL" in original_signal else ("BUY_PUT" if "PUT" in original_signal else "NEUTRAL")
     logger.info(f"[ANALYSIS] NEUTRAL | {rejection_reason} | setup={setup} | direction={original_direction} | price={ctx.current_price:.2f} | atr={ctx.atr:.2f}")
@@ -31,8 +31,15 @@ def build_neutral_placeholder(
         "setup": setup,
         "rejection_reason": rejection_reason,
         "original_signal": original_direction,
+        "baseline_signal": getattr(ctx.state, 'baseline_signal', original_direction),
+        "paper_signal": getattr(ctx.state, 'paper_signal', "NEUTRAL"),
+        "rule_applied": getattr(ctx.state, 'rule_applied', "NONE"),
+        "shadow_decision": getattr(ctx.state, 'shadow_decision', None),
         "entry_price": ctx.current_price,
         "atr": ctx.atr,
+        "adx": float(ctx.adx),
+        "zscore": float(ctx.zscore),
+        "tf15_trend": ctx.tf15_trend,
         "timestamp": ctx.timestamp,
         "regime": ctx.current_regime
     }
@@ -47,7 +54,7 @@ def build_signal(
 ) -> Dict[str, Any]:
     """
     Builds the final trade signal dictionary with targets, stop loss,
-    and sizing multipliers.
+    sizing multipliers, and tri-state paper/shadow metadata.
     """
     sl_points = ctx.atr * Config.SL_MULTIPLIER 
     tg_points = ctx.atr * Config.TARGET_MULTIPLIER
@@ -71,15 +78,21 @@ def build_signal(
         "target": ctx.current_price + tg_points if "CALL" in signal else ctx.current_price - tg_points,
         "atr": ctx.atr,
         "timestamp": ctx.timestamp,
-        "adx": ctx.adx,
+        "adx": float(ctx.adx),
+        "zscore": float(ctx.zscore),
+        "tf15_trend": ctx.tf15_trend,
         "vol_ratio": ctx.patterns.get('vol_ratio', ctx.patterns.get('volume_ratio', 1.0)),
         "volume": float(ctx.last_candle.get('volume', 0.0)),
         "regime": ctx.current_regime,
         "size_multiplier": size_mult,
+        "baseline_signal": getattr(ctx.state, 'baseline_signal', signal),
+        "paper_signal": signal,
+        "rule_applied": getattr(ctx.state, 'rule_applied', "NONE"),
+        "shadow_decision": getattr(ctx.state, 'shadow_decision', None),
     }
     
     # Mark as signaled to prevent duplicates on the same candle
     ctx.state.last_signal_time = ctx.timestamp
     
-    logger.mandatory(f"[ANALYSIS] {ctx.symbol}: {signal} | Setup: {setup} | Score: {score} | Vol: {res['vol_ratio']:.2f}x")
+    logger.mandatory(f"[ANALYSIS] {ctx.symbol}: {signal} | Setup: {setup} | Score: {score} | Vol: {res['vol_ratio']:.2f}x | Rule: {res['rule_applied']}")
     return res

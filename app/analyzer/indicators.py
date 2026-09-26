@@ -60,12 +60,8 @@ def compute_htf_trend(candles: List[Dict], timeframe: str) -> str:
     """
     df_htf = resample_candles(candles, timeframe)
     trend = "NEUTRAL"
-    if not df_htf.empty and len(df_htf) > 10:
-        ema_series = df_htf.ta.ema(length=21)
-        if isinstance(ema_series, pd.DataFrame):
-            ema_series = ema_series.iloc[:, 0]
-            
-        df_htf['ema21'] = ema_series
+    if not df_htf.empty and len(df_htf) >= 3:
+        df_htf['ema21'] = df_htf['close'].ewm(span=21, adjust=False).mean()
         last_bar = df_htf.iloc[-1]
         
         if pd.notna(last_bar['ema21']):
