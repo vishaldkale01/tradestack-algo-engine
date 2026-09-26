@@ -39,5 +39,27 @@ NSE.json.gz
 backtests/data/
 backtests/reports/
 scripts/output.csv
-logs/
 scratch/reports
+
+# Logs (all trading log files and trade JSONs)
+logs/
+
+# Recorded market data (auto-generated at runtime)
+data/market_data/
+
+# Test recorder artifact directories
+data/test_recorder/
+data/test_recorder_deep/
+data/test_recorder_isolation/
+data/test_recorder_massive/
+data/test_recorder_resilience/
+
+# One-time debug/analysis reports (root level)
+DOUBLE_BOTTOM_ANALYSIS.md
+PARABOLIC_REPORT.md
+TRENDING_DEBUG_REPORT.md
+phase12b_comparison.md
+vwap_bounce_bucket_analysis.csv
+
+# Scratch study results
+scratch/*.json

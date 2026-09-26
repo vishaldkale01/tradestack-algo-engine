@@ -70,14 +70,15 @@ class AuthorizedMarketDataStreamerV3(upstox_client.MarketDataStreamerV3):
 
 
 class UpstoxWebSocket:
-    def __init__(self, access_token: str, user_id: str = None, config: dict = None, on_data_callback=None):
+    def __init__(self, access_token: str, user_id: str = None, config: dict = None, on_data_callback=None, recorder=None):
         self.access_token = access_token.strip() if access_token else ""
         if self.access_token.startswith("Bearer "):
             self.access_token = self.access_token.replace("Bearer ", "").strip()
         self.user_id = user_id
         self.config = config or {}
         self.on_data_callback = on_data_callback
-        
+        self.recorder = recorder
+
         # Logging Setup
         self.logger = CustomLogger("WS", debug_enabled=self.config.get("DEBUG_MODE", False))
 
@@ -120,6 +121,10 @@ class UpstoxWebSocket:
     def on_message(self, message):
         """Called when market data is received"""
         try:
+            # Non-Blocking Async Sidecar Tap (Captures RAW payload before any processing)
+            if self.recorder and self.recorder.is_enabled:
+                self.recorder.enqueue(message)
+
             # The SDK automatically decodes protobuf messages
             # message is already a Python dict
             feeds = message.get("feeds", {})

@@ -51,7 +51,14 @@ async def start_trading(data: StartTradingRequest):
                     "ENABLE_HS_TOP": False,
                     "ENABLE_DEPTH_GATING": True,
                     "MIN_DEPTH_QTY": 30,
-                    "MAX_SPREAD_WIDTH": 5.0
+                    "MAX_SPREAD_WIDTH": 5.0,
+                    "ENABLE_MARKET_DATA_RECORDER": True,
+                    "USE_DUCKDB_PARQUET_RECORDER": True,
+                    "RECORDER_FORMAT": "parquet",
+                    "RECORDER_SINK_REDIS_STREAM": False,
+                    "REDIS_STREAM_KEY": "stream:market_data",
+                    "RECORDER_OUTPUT_PATH": "data/market_data",
+                    "RECORDER_BUFFER_SIZE": 50000
                 }
             }
         }

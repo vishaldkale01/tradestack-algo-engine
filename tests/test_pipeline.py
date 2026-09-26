@@ -127,7 +127,7 @@ async def run_verification():
     # ----------------------------------------------------
     print("\n--- TEST 2: Dynamic RSI Zone Shift & Pullback ---")
     
-    analyzer = TrendAnalyzer(user_id="verification_user")
+    analyzer = TrendAnalyzer(user_id="verification_user", config={"ENABLE_HTF_CONFIRMATION": False})
     symbol = "NSE_INDEX|Nifty Bank"
     
     # Generate 140 steady bullish wave candles (spanning Day 1 morning, Day 1 afternoon, and Day 2 morning)

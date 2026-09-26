@@ -201,14 +201,24 @@ class VwapBounceStrategy(BaseStrategy):
         if abs(ctx.current_price - ctx.vwap) <= vwap_zone:
             if (ctx.patterns['is_hammer'] or ctx.patterns['is_bullish_engulfing'] or
                     ctx.patterns['is_morning_star']) and ctx.current_price >= ctx.vwap - vwap_zone:
+                # Multi-Timeframe Alignment: Do not buy CALL if higher-timeframe trend is Bearish
+                if ctx.tf15_trend == "BEARISH" or ctx.tf5_trend == "BEARISH":
+                    return None
                 score = 5
                 if ctx.patterns.get('has_volume_support'):
+                    score += 1
+                if ctx.tf5_trend == "BULLISH":
                     score += 1
                 return SignalResult(signal="BUY_CALL", setup=self.name, score=score)
             elif (ctx.patterns['is_shooting_star'] or ctx.patterns['is_bearish_engulfing'] or
                       ctx.patterns['is_evening_star']) and ctx.current_price <= ctx.vwap + vwap_zone:
+                # Multi-Timeframe Alignment: Do not buy PUT if higher-timeframe trend is Bullish
+                if ctx.tf15_trend == "BULLISH" or ctx.tf5_trend == "BULLISH":
+                    return None
                 score = 5
                 if ctx.patterns.get('has_volume_support'):
+                    score += 1
+                if ctx.tf5_trend == "BEARISH":
                     score += 1
                 return SignalResult(signal="BUY_PUT", setup=self.name, score=score)
         return None
@@ -226,20 +236,32 @@ class EmaRetestStrategy(BaseStrategy):
         return True
 
     def evaluate(self, ctx: SignalContext) -> Optional[SignalResult]:
-        ema21_zone = ctx.ema21 * 0.001
-        at_ema21   = abs(ctx.current_price - ctx.ema21) <= ema21_zone
-        at_ema9    = abs(ctx.current_price - ctx.ema9)  <= (ctx.ema9 * 0.001)
-        if at_ema21 or at_ema9:
-            if ctx.is_uptrend and (ctx.patterns['is_hammer'] or ctx.patterns['is_bullish_engulfing']):
-                score = 4
+        # BUY_CALL: Trend EMA9 > EMA21 and Price > VWAP
+        # Retest: Low <= EMA9 * 1.001 and Close > Open and Close > EMA9
+        if (ctx.ema9 > ctx.ema21) and (ctx.current_price > ctx.vwap):
+            if (ctx.last_candle['low'] <= ctx.ema9 * 1.001) and (ctx.current_price > ctx.last_candle['open']) and (ctx.current_price > ctx.ema9):
+                if ctx.tf15_trend == "BEARISH" or ctx.tf5_trend == "BEARISH":
+                    return None
+                score = 5
                 if ctx.patterns.get('has_volume_support'):
+                    score += 1
+                if ctx.tf5_trend == "BULLISH":
                     score += 1
                 return SignalResult(signal="BUY_CALL", setup=self.name, score=score)
-            elif ctx.is_downtrend and (ctx.patterns['is_shooting_star'] or ctx.patterns['is_bearish_engulfing']):
-                score = 4
+
+        # BUY_PUT: Trend EMA9 < EMA21 and Price < VWAP
+        # Retest: High >= EMA9 * 0.999 and Close < Open and Close < EMA9
+        elif (ctx.ema9 < ctx.ema21) and (ctx.current_price < ctx.vwap):
+            if (ctx.last_candle['high'] >= ctx.ema9 * 0.999) and (ctx.current_price < ctx.last_candle['open']) and (ctx.current_price < ctx.ema9):
+                if ctx.tf15_trend == "BULLISH" or ctx.tf5_trend == "BULLISH":
+                    return None
+                score = 5
                 if ctx.patterns.get('has_volume_support'):
                     score += 1
+                if ctx.tf5_trend == "BEARISH":
+                    score += 1
                 return SignalResult(signal="BUY_PUT", setup=self.name, score=score)
+
         return None
 
 # ---------------------------------------------------------------------------

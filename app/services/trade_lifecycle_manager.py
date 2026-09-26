@@ -81,46 +81,57 @@ class ActiveTradeContext:
         if mfe > self.highest_mfe:
             self.highest_mfe = mfe
         
-        # 1. Break-Even Logic (At 1.5 ATR) - Relaxed from 1.0
-        # Move SL to Entry if not already moved
-        if not self.be_moved and mfe >= (1.5 * self.atr):
-            self.current_sl = self.index_entry_price
-            self.be_moved = True
-            actions["update_sl"] = self.current_sl
-            actions["log"] = "Moved SL to Break-Even (1.5 ATR Reached)"
-            
-        # 2. Partial Exit (At 1.2 ATR)
+        # 1. Partial Exit & Single-Lot Profit Lock Milestone (At 1.2 ATR)
         if not self.is_partial_booked and mfe >= (1.2 * self.atr):
             self.is_partial_booked = True
-            actions["partial_exit"] = 0.5 # 50%
-            actions["log"] = "Partial Profit Booked (1.2 ATR Reached)"
+            actions["partial_exit"] = 0.5  # 50% for multi-lot positions
             
+            # For all positions (including 1-lot accounts), lock in +0.3 ATR profit floor into SL
+            if self.trade.trade_type == TradeType.CALL:
+                lock_sl = self.index_entry_price + (0.3 * self.atr)
+                if lock_sl > self.current_sl:
+                    self.current_sl = lock_sl
+                    actions["update_sl"] = self.current_sl
+                    actions["log"] = f"Virtual Profit Lock Activated (+1.2 ATR MFE) -> SL moved to profit zone {self.current_sl:.2f} (+0.3 ATR)"
+            else:  # PUT
+                lock_sl = self.index_entry_price - (0.3 * self.atr)
+                if lock_sl < self.current_sl:
+                    self.current_sl = lock_sl
+                    actions["update_sl"] = self.current_sl
+                    actions["log"] = f"Virtual Profit Lock Activated (+1.2 ATR MFE) -> SL moved to profit zone {self.current_sl:.2f} (+0.3 ATR)"
+
+        # 2. Break-Even Logic (At 1.5 ATR)
+        if not self.be_moved and mfe >= (1.5 * self.atr):
+            self.be_moved = True
+            if self.trade.trade_type == TradeType.CALL:
+                be_sl = max(self.current_sl, self.index_entry_price + (0.3 * self.atr))
+            else:
+                be_sl = min(self.current_sl, self.index_entry_price - (0.3 * self.atr))
+            if be_sl != self.current_sl:
+                self.current_sl = be_sl
+                actions["update_sl"] = self.current_sl
+                actions["log"] = f"Moved SL to Break-Even / Profit Lock Floor {self.current_sl:.2f} (1.5 ATR Reached)"
+
         # 3. Trailing Stop (Starts at 1.5 ATR for strict momentum)
-        # Soft Trail: Use Candle High/Low logic
         if mfe >= (1.5 * self.atr):
             self.trailing_active = True
-            
+
         if self.trailing_active:
-            new_sl = self.current_sl
-            
-            # Vol-Trail (ATR Based) - More robust than just Candle H/L
-            atr_buffer = 1.5 * self.atr
-            
-            # If target reached, we tighten the buffer to secure profits
-            if self.target_reached:
-                atr_buffer = 0.5 * self.atr
-            
+            # 0.8 * ATR post-target gives breathing room against 1m wicks; 1.2 * ATR standard during run
+            atr_buffer = 0.8 * self.atr if self.target_reached else 1.2 * self.atr
+
             if self.trade.trade_type == TradeType.CALL:
-                # Trail using price minus ATR buffer
                 vol_trail_sl = current_price - atr_buffer
-                new_sl = max(self.current_sl, vol_trail_sl)
-            else: # PUT
+                min_floor = self.index_entry_price + (0.3 * self.atr) if self.be_moved else self.current_sl
+                new_sl = max(self.current_sl, vol_trail_sl, min_floor)
+            else:  # PUT
                 vol_trail_sl = current_price + atr_buffer
-                new_sl = min(self.current_sl, vol_trail_sl)
-            
+                max_ceiling = self.index_entry_price - (0.3 * self.atr) if self.be_moved else self.current_sl
+                new_sl = min(self.current_sl, vol_trail_sl, max_ceiling)
+
             if new_sl != self.current_sl:
                 self.current_sl = new_sl
                 actions["update_sl"] = self.current_sl
-                actions["log"] = f"Trailing SL Updated to {new_sl} (Vol-Trail)"
+                actions["log"] = f"Trailing SL Updated to {new_sl:.2f} (Vol-Trail: {atr_buffer:.1f} pt buffer)"
 
         return actions

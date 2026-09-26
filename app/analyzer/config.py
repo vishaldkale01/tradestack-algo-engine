@@ -30,7 +30,7 @@ class Config:
 
     # Time Windows (IST)
     TIME_MORNING_START   = time(9, 30)   # 15-min post-open start gate
-    TIME_MORNING_END     = time(12, 0)   # Pre-lunch cutoff
+    TIME_MORNING_END     = time(11, 45)  # Pre-lunch cutoff (shifted from 12:00 to avoid illiquid midday chop)
     TIME_AFTERNOON_START = time(14, 0)   # Post-lunch restart
     TIME_AFTERNOON_END   = time(15, 30)  # Until close
 
@@ -43,13 +43,19 @@ class Config:
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIG: dict = {
     "ENABLE_HS_TOP":              False,
-    "ENABLE_MOMENTUM_ENTRY":      False,
+    "ENABLE_MOMENTUM_ENTRY":      True,
     "ENABLE_VWAP_BOUNCE":         True,
+    "ENABLE_EMA_RETEST":          True,
+    "EMA_RETEST_ALLOWED_START":   "09:20",
+    "EMA_RETEST_ALLOWED_END":     "12:30",
     "ENABLE_VWAP_REGIME_GATE":    False,
     "ENABLE_EXHAUSTION_BYPASS":   False,
-    "VWAP_BOUNCE_ALLOWED_START":  "10:15",
+    "ENABLE_HTF_CONFIRMATION":    True,   # Multi-Timeframe 15m Trend Gate
+    "ENABLE_RSI_BARRIER":         True,   # Reject BUY_PUT < 28 RSI / BUY_CALL > 72 RSI
+    "MIN_5BAR_AVG_RANGE":         16.0,   # Minimum 5-bar candle range (points)
+    "VWAP_BOUNCE_ALLOWED_START":  "09:30",
     "VWAP_BOUNCE_ALLOWED_END":    "14:30",
-    "REVERSAL_ALLOWED_START":     "10:30",
+    "REVERSAL_ALLOWED_START":     "09:30",
     "REVERSAL_SETUPS_TO_FILTER": [
         "ST_REVERSAL", "HS_BOTTOM", "DOJI_BOTTOM_REVERSAL",
         "DOUBLE_TOP", "DOUBLE_BOTTOM", "DOJI_TOP_REVERSAL", "HS_TOP",
@@ -81,6 +87,7 @@ BASE_SCORES: dict = {
     "TREND_PULLBACK":       4,
     "CPR_BOUNCE":           5,
     "VWAP_BOUNCE":          5,
+    "EMA_RETEST":           5,
     "EMA_RETEST":           4,
     "ST_REVERSAL":          2,
     "INSIDE_BAR_BREAKOUT":  4,

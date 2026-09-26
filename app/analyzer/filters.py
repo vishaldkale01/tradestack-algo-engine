@@ -17,8 +17,8 @@ def is_time_valid(dt: datetime) -> bool:
     """Check if the given time is within allowed trading hours (excluding lunch slump)"""
     ist_dt = to_ist(dt)
     t = ist_dt.time()
-    if time(12, 0) <= t <= time(14, 0):
-        return False  # Strict Lunch Slump Avoidance
+    if Config.TIME_MORNING_END <= t <= Config.TIME_AFTERNOON_START:
+        return False  # Strict Midday / Lunch Slump Avoidance (11:45 - 14:00)
         
     if Config.TIME_MORNING_START <= t <= Config.TIME_MORNING_END:
         return True
@@ -56,6 +56,7 @@ def apply_filters(
     enable_momentum_entry = config.get("ENABLE_MOMENTUM_ENTRY", False)
     enable_hs_top = config.get("ENABLE_HS_TOP", False)
     enable_vwap_bounce = config.get("ENABLE_VWAP_BOUNCE", True)
+    enable_ema_retest = config.get("ENABLE_EMA_RETEST", True)
 
     # 1. Feature Flag checks
     if setup == "MOMENTUM_ENTRY" and not enable_momentum_entry:
@@ -64,13 +65,15 @@ def apply_filters(
         return "NEUTRAL", "HS_TOP disabled via config"
     if setup == "VWAP_BOUNCE" and not enable_vwap_bounce:
         return "NEUTRAL", "VWAP_BOUNCE disabled via config"
+    if setup == "EMA_RETEST" and not enable_ema_retest:
+        return "NEUTRAL", "EMA_RETEST disabled via config"
 
-    # 2. VWAP_BOUNCE Time Window Check
+    # 2. Setup Time Window Checks
     if setup == "VWAP_BOUNCE":
         ist_dt = to_ist(ctx.timestamp)
         ist_time = ist_dt.time()
         
-        allowed_start_str = config.get("VWAP_BOUNCE_ALLOWED_START", "09:30")
+        allowed_start_str = config.get("VWAP_BOUNCE_ALLOWED_START", "10:15")
         allowed_end_str = config.get("VWAP_BOUNCE_ALLOWED_END", "14:30")
         
         sh, sm = map(int, allowed_start_str.split(":"))
@@ -81,6 +84,22 @@ def apply_filters(
         
         if ist_time < allowed_start or ist_time > allowed_end:
             return "NEUTRAL", "blocked_by_vwap_time_window"
+
+    if setup == "EMA_RETEST":
+        ist_dt = to_ist(ctx.timestamp)
+        ist_time = ist_dt.time()
+        
+        allowed_start_str = config.get("EMA_RETEST_ALLOWED_START", "09:20")
+        allowed_end_str = config.get("EMA_RETEST_ALLOWED_END", "12:30")
+        
+        sh, sm = map(int, allowed_start_str.split(":"))
+        eh, em = map(int, allowed_end_str.split(":"))
+        
+        allowed_start = time(sh, sm)
+        allowed_end = time(eh, em)
+        
+        if ist_time < allowed_start or ist_time > allowed_end:
+            return "NEUTRAL", "blocked_by_ema_retest_time_window"
 
     # 3. Reversal Setups Morning Time Filter
     reversal_setups_list = config.get("REVERSAL_SETUPS_TO_FILTER", [
@@ -153,8 +172,9 @@ def apply_filters(
             return "NEUTRAL", f"VWAP_BOUNCE blocked in {ctx.current_regime} regime"
 
     # 5. Hard ADX Filter Rejections
-    if setup in ("MOMENTUM_ENTRY", "TREND_CONTINUATION", "TREND_PULLBACK", "IMPULSE_SCALP", "HS_TOP", "DOUBLE_TOP", "HS_BOTTOM", "DOUBLE_BOTTOM") and ctx.adx < 25:
-        return "NEUTRAL", f"No Trend (ADX={ctx.adx:.1f} < 25, trend-following strategies require 25+)"
+    min_adx = float(config.get("MIN_ADX_THRESHOLD", 18.0))
+    if setup in ("MOMENTUM_ENTRY", "TREND_CONTINUATION", "TREND_PULLBACK", "IMPULSE_SCALP", "HS_TOP", "DOUBLE_TOP", "HS_BOTTOM", "DOUBLE_BOTTOM") and ctx.adx < min_adx:
+        return "NEUTRAL", f"No Trend (ADX={ctx.adx:.1f} < {min_adx:.1f}, trend-following strategies require {min_adx:.1f}+)"
 
     # 6. Z-Score Sustained Check
     recent_z = ctx.df['zscore20'].dropna().tail(5).values
@@ -171,9 +191,33 @@ def apply_filters(
         logger.mandatory(f"[Z-BLOCK] BUY_CALL rejected: {rejection_reason}")
         return "NEUTRAL", rejection_reason
 
+    # 7.1 RSI Exhaustion Barrier Filter
+    enable_rsi_barrier = config.get("ENABLE_RSI_BARRIER", True)
+    ema_aligned_bull = ctx.ema9 > ctx.ema21
+    ema_aligned_bear = ctx.ema9 < ctx.ema21
+    if enable_rsi_barrier:
+        if signal == "BUY_PUT" and ctx.rsi < 28.0 and not ema_aligned_bear and not z_sustained:
+            rejection_reason = f"Oversold Barrier: RSI={ctx.rsi:.1f} < 28.0 (Severe mean-reversion bounce risk)"
+            logger.mandatory(f"[RSI-BLOCK] BUY_PUT rejected: {rejection_reason}")
+            return "NEUTRAL", rejection_reason
+        elif signal == "BUY_CALL" and ctx.rsi > 72.0 and not ema_aligned_bull and not z_sustained:
+            rejection_reason = f"Overbought Barrier: RSI={ctx.rsi:.1f} > 72.0 (Severe mean-reversion drop risk)"
+            logger.mandatory(f"[RSI-BLOCK] BUY_CALL rejected: {rejection_reason}")
+            return "NEUTRAL", rejection_reason
+
+    # 7.2 Minimum Volatility / Range Compression Filter
+    min_5bar_range = float(config.get("MIN_5BAR_AVG_RANGE", 16.0))
+    if setup not in ("COMPRESSION_BREAKOUT", "INSIDE_BAR_BREAKOUT") and len(ctx.df) >= 5:
+        recent_5 = ctx.df.tail(5)
+        avg_5_range = float((recent_5['high'] - recent_5['low']).mean())
+        if avg_5_range < min_5bar_range:
+            rejection_reason = f"Low Volatility Compression: 5-bar Avg Range {avg_5_range:.1f} pts < {min_5bar_range:.1f} pts (Theta bleed risk)"
+            logger.debug(f"[RANGE-BLOCK] {signal} rejected: {rejection_reason}")
+            return "NEUTRAL", rejection_reason
+
     # 8. Moderate Z-Score Block
-    if signal == "BUY_CALL" and ctx.zscore > 1.5 and ctx.adx < 35 and not z_sustained:
-        rejection_reason = f"Moderate Z-Score Block: Z-Score={ctx.zscore:.2f} > 1.5 and ADX={ctx.adx:.1f} < 35"
+    if signal == "BUY_CALL" and ctx.zscore > 1.5 and ctx.adx < 25 and not ema_aligned_bull and not z_sustained:
+        rejection_reason = f"Moderate Z-Score Block: Z-Score={ctx.zscore:.2f} > 1.5 and ADX={ctx.adx:.1f} < 25"
         logger.mandatory(f"[Z-BLOCK] BUY_CALL rejected: {rejection_reason}")
         return "NEUTRAL", rejection_reason
 
@@ -257,3 +301,63 @@ def apply_filters(
 
     ctx.state.paper_signal = signal
     return signal, rejection_reason
+
+
+def check_l2_dual_guard(
+    strike_meta: Dict[str, Any],
+    config: Dict[str, Any],
+    setup_name: str = "VWAP_BOUNCE"
+) -> Tuple[bool, str]:
+    """
+    Level-2 Dual Guard Filter for VWAP_BOUNCE and high-precision scalp setups.
+    Checks:
+      1. Option Spread <= MAX_L2_SPREAD (Default <= ₹3.50)
+      2. Bid/Ask Imbalance >= MIN_L2_BID_IMBALANCE (Default >= +0.15)
+    Returns: Tuple of (is_passed: bool, reason: str)
+    """
+    enable_l2_guard = config.get("ENABLE_L2_DUAL_GUARD", False)
+    if not enable_l2_guard:
+        return True, "PASSED: L2 Dual Guard Disabled"
+
+    # Evaluate for specified setup (Default VWAP_BOUNCE)
+    target_setups = config.get("L2_DUAL_GUARD_SETUPS", ["VWAP_BOUNCE"])
+    if setup_name not in target_setups:
+        return True, f"PASSED: L2 Dual Guard Not Applicable to {setup_name}"
+
+    if not strike_meta or not isinstance(strike_meta, dict):
+        return False, "BLOCKED: Level-2 Metadata Missing"
+
+    # Extract Bid/Ask Quotes
+    quotes = strike_meta.get("depth") or strike_meta.get("quotes") or strike_meta.get("bidAskQuote", [])
+    if not quotes or len(quotes) == 0:
+        return False, "BLOCKED: Level-2 Quotes Array Empty"
+
+    top_quote = quotes[0]
+    best_bid = float(top_quote.get("bp", 0.0))
+    best_ask = float(top_quote.get("ap", 0.0))
+
+    if best_bid <= 0 or best_ask <= 0:
+        return False, "BLOCKED: Invalid Best Bid/Ask Price"
+
+    # 1. Option Spread Width Gate
+    spread = best_ask - best_bid
+    max_allowed_spread = float(config.get("MAX_L2_SPREAD", 3.50))
+    if spread > max_allowed_spread:
+        return False, f"BLOCKED by L2 Dual Guard: Option Spread ₹{spread:.2f} exceeds Max ₹{max_allowed_spread:.2f}"
+
+    # 2. Bid/Ask Imbalance Gate (Top-5 Depth)
+    total_bid_qty = sum(float(q.get("bq", 0)) for q in quotes[:5])
+    total_ask_qty = sum(float(q.get("aq", 0)) for q in quotes[:5])
+
+    total_depth = total_bid_qty + total_ask_qty
+    if total_depth <= 0:
+        return False, "BLOCKED by L2 Dual Guard: Total Depth Qty is 0"
+
+    bid_imbalance = (total_bid_qty - total_ask_qty) / total_depth
+    min_allowed_imbalance = float(config.get("MIN_L2_BID_IMBALANCE", 0.15))
+
+    if bid_imbalance < min_allowed_imbalance:
+        return False, f"BLOCKED by L2 Dual Guard: Bid Imbalance {bid_imbalance:+.2f} below Min {min_allowed_imbalance:+.2f}"
+
+    return True, f"PASSED L2 Dual Guard (Spread: ₹{spread:.2f}, Imbalance: {bid_imbalance:+.2f})"
+
