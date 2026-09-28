@@ -623,7 +623,9 @@ class UserTrader:
             # Finding the strike closest to target_delta
             best_diff = 1.0
             for label, details in self.strike_metadata.items():
-                if details['type'] == option_type:
+                if not isinstance(details, dict):
+                    continue
+                if details.get('type') == option_type:
                     delta_raw = details.get('delta')
                     if delta_raw is None or delta_raw == 0:
                         continue # Missing or 0 delta, skip smart matching and use fallback

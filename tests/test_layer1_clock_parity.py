@@ -304,6 +304,47 @@ class TestLayer1ClockParity(unittest.TestCase):
         # Verify trader clock matches
         self.assertEqual(trader.clock.now().date(), date(2026, 8, 18))
 
+    def test_10_incomplete_option_metadata_handled_defensively(self):
+        """
+        Verify missing metadata fields (e.g. missing 'type' or 'delta') produce a clean rejection
+        or fallback without throwing unhandled exceptions or breaking market data dispatch.
+        """
+        config = {
+            "PAPER_TRADING": True,
+            "target_symbol": "NSE_INDEX|Nifty Bank",
+            "ENABLE_MARKET_DATA_RECORDER": False,
+            "PERSISTENCE_MODE": "REPLAY_MEMORY"
+        }
+        trader = UserTrader("test_incomplete_meta_user", "REPLAY_TOKEN", config)
+        
+        # Incomplete metadata dictionary lacking 'type' and 'delta'
+        trader.strike_metadata["54400_CE"] = {
+            "instrument_key": "NSE_FO|69760",
+            "ltp": 250.0
+            # Note: 'type' is deliberately missing
+        }
+        
+        sig = {
+            "signal": "BUY_CALL",
+            "setup": "VWAP_BOUNCE",
+            "entry_price": 54620.0,
+            "stop_loss": 54550.0,
+            "target": 54750.0,
+            "atr": 45.0,
+            "confidence": 8,
+            "score": 8,
+            "timestamp": trader.clock.now()
+        }
+        
+        # Must execute cleanly without raising KeyError or crashing
+        try:
+            asyncio.run(trader.handle_signal(sig))
+            handled_without_crash = True
+        except KeyError:
+            handled_without_crash = False
+            
+        self.assertTrue(handled_without_crash, "handle_signal must not raise KeyError on missing 'type' field")
+
 
 if __name__ == "__main__":
     unittest.main()
