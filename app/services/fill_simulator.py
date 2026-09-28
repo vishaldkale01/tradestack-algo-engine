@@ -136,13 +136,13 @@ class OrderBookState:
         new_asks = []
 
         for q in quotes:
-            bp = float(q.get("bp") or q.get("bid_price") or 0.0)
-            bq = int(q.get("bq") or q.get("bid_quantity") or 0)
-            bo = int(q.get("bo") or q.get("bid_orders") or 1)
+            bp = float(q.get("bp") or q.get("bidP") or q.get("bid_price") or 0.0)
+            bq = int(q.get("bq") or q.get("bidQ") or q.get("bid_quantity") or 0)
+            bo = int(q.get("bo") or q.get("bidO") or q.get("bid_orders") or 1)
 
-            ap = float(q.get("ap") or q.get("ask_price") or 0.0)
-            aq = int(q.get("aq") or q.get("ask_quantity") or 0)
-            ao = int(q.get("ao") or q.get("ask_orders") or 1)
+            ap = float(q.get("ap") or q.get("askP") or q.get("ask_price") or 0.0)
+            aq = int(q.get("aq") or q.get("askQ") or q.get("ask_quantity") or 0)
+            ao = int(q.get("ao") or q.get("askO") or q.get("ask_orders") or 1)
 
             if bp > 0 and bq > 0:
                 new_bids.append(BookLevel(price=bp, quantity=bq, orders=bo))
