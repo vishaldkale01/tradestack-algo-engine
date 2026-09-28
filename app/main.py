@@ -27,6 +27,8 @@ class StartTradingRequest(BaseModel):
     trade_mode: str = "VIRTUAL"
     DEBUG_MODE: bool = False
     USE_AI_VALIDATION: bool = False
+    ENABLE_MARKET_DATA_RECORDER: bool = True
+    RECORDER_OUTPUT_PATH: str = "data/market_data"
 
 # --- HTTP Endpoints ---
 
@@ -52,12 +54,12 @@ async def start_trading(data: StartTradingRequest):
                     "ENABLE_DEPTH_GATING": True,
                     "MIN_DEPTH_QTY": 30,
                     "MAX_SPREAD_WIDTH": 5.0,
-                    "ENABLE_MARKET_DATA_RECORDER": True,
+                    "ENABLE_MARKET_DATA_RECORDER": data.ENABLE_MARKET_DATA_RECORDER,
                     "USE_DUCKDB_PARQUET_RECORDER": True,
                     "RECORDER_FORMAT": "parquet",
                     "RECORDER_SINK_REDIS_STREAM": False,
                     "REDIS_STREAM_KEY": "stream:market_data",
-                    "RECORDER_OUTPUT_PATH": "data/market_data",
+                    "RECORDER_OUTPUT_PATH": data.RECORDER_OUTPUT_PATH,
                     "RECORDER_BUFFER_SIZE": 50000
                 }
             }
