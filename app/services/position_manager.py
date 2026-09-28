@@ -18,6 +18,7 @@ from app.services.order_execution_service import OrderExecutionService
 from app.services.market_data_service import MarketDataService
 from app.services.trade_lifecycle_manager import ActiveTradeContext
 from app.utils.logger import CustomLogger
+from app.utils.clock import IClock, system_clock
 
 
 class PositionManager:
@@ -39,6 +40,7 @@ class PositionManager:
         execution_service: OrderExecutionService,
         market_data_service: MarketDataService,
         logger: CustomLogger,
+        clock: Optional[IClock] = None,
     ):
         self.user_id = user_id
         self.config = config
@@ -46,6 +48,7 @@ class PositionManager:
         self.execution_service = execution_service
         self.market_data_service = market_data_service
         self.logger = logger
+        self.clock = clock or system_clock
 
     # ------------------------------------------------------------------
     # Depth & Spread Gating
@@ -301,7 +304,7 @@ class PositionManager:
                     if exit_option_price > 0:
                         ltp_source = "CACHED_LTP"
                         ltp_age_seconds = (
-                            (datetime.now() - last_update).total_seconds() if last_update else 999.0
+                            (self.clock.now() - last_update).total_seconds() if last_update else 999.0
                         )
                         self.logger.warning(
                             f"[EXIT] Using cached LTP for {active_trade.trade.symbol}: "
@@ -367,7 +370,7 @@ class PositionManager:
 
         # Persist trade record
         active_trade.trade.status = TradeStatus.CLOSED
-        active_trade.trade.exit.time = datetime.now()
+        active_trade.trade.exit.time = self.clock.now()
         active_trade.trade.exit.price = float(exit_option_price)
         active_trade.trade.exit.order_id = exit_resp.get("data", {}).get("order_id")
         active_trade.trade.exit.reason = reason

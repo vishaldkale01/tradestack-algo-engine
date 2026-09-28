@@ -103,6 +103,9 @@ class CustomLogger:
     def error(self, message: str):
         self._log("ERROR", message, color=Colors.RED, icon="❌")
 
+    def critical(self, message: str):
+        self._log("CRITICAL", message, color=Colors.RED, icon="🚨")
+
     def exception(self, message: str):
         import traceback
         stack_trace = traceback.format_exc()

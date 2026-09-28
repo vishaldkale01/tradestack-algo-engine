@@ -156,6 +156,10 @@ class DuckDBParquetReplaySource(IMarketDataSource):
                     except Exception:
                         raw_payload = {}
 
+                    # Explicitly inject recv_ts so downstream consumers & SimulationClock receive it
+                    if isinstance(raw_payload, dict):
+                        raw_payload["recv_ts"] = curr_recv_ts
+
                     # 1. Dispatch to Engine Callback
                     if self.callback:
                         await self.callback(raw_payload)
@@ -286,6 +290,8 @@ class RedisStreamMarketDataSource(IMarketDataSource):
                         self.processed_count += 1
                         
                         raw_payload = payload.get("raw_payload", payload)
+                        if isinstance(raw_payload, dict) and "recv_ts" in payload and "recv_ts" not in raw_payload:
+                            raw_payload["recv_ts"] = payload["recv_ts"]
                         await self.callback(raw_payload)
 
             except asyncio.CancelledError:
