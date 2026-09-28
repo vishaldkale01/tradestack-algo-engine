@@ -25,6 +25,8 @@ from app.services.crash_recovery_service import CrashRecoveryService
 from app.services.market_data_recorder import AsyncMarketDataRecorder
 from app.services.parquet_recorder import DuckDBParquetRecorder
 from app.analyzer.filters import check_l2_dual_guard
+from app.utils.clock import IClock, system_clock
+from app.utils.memory_db import MemoryDatabaseMock
 
 # Late-day protection constants (IST timezone)
 NO_NEW_ENTRY_AFTER = "15:15"
@@ -32,13 +34,18 @@ FORCE_EXIT_ALL_AT = "15:20"
 EOD_AUDIT_AT = "15:30"
 
 class UserTrader:
-    def __init__(self, user_id: str, access_token: str, config: dict):
+    def __init__(self, user_id: str, access_token: str, config: dict, clock: Optional[IClock] = None):
 
         self.user_id = user_id
         self.access_token = access_token
         self.config = config
+        self.clock = clock or system_clock
         self.ws_client = None
         self.market_data_service = MarketDataService(access_token)
+        
+        # Persistence isolation (In-memory DB and mock Redis during replay)
+        is_replay_memory = config.get("PERSISTENCE_MODE") == "REPLAY_MEMORY" or access_token.startswith("REPLAY")
+        self._memory_db = MemoryDatabaseMock() if is_replay_memory else None
         
         # Managers
         self.audit_log = AuditLogger(user_id)
@@ -59,7 +66,9 @@ class UserTrader:
             user_id, 
             total_capital=total_capital, 
             max_risk_per_trade_pct=max_risk_pct, 
-            max_daily_loss_pct=max_loss_pct
+            max_daily_loss_pct=max_loss_pct,
+            clock=self.clock,
+            in_memory=is_replay_memory
         )
         self.analyzer = TrendAnalyzer(user_id, config)
         self.ai_validator = AIValidator()
@@ -100,6 +109,12 @@ class UserTrader:
         
         self.logger.info(f"Initialized Trader for {user_id} with Target Symbol: {self.target_symbol}")
 
+    async def _get_database(self):
+        """Return isolated in-memory DB in replay mode, or live MongoDB database."""
+        if self._memory_db is not None:
+            return self._memory_db
+        return await get_database()
+
     async def on_market_data(self, message):
         """Callback from WebSocket"""
         async with self._market_data_lock:
@@ -108,6 +123,11 @@ class UserTrader:
     async def _on_market_data_internal(self, message):
         """Internal callback to handle market data sequentially"""
         try:
+            # Advance simulation clock strictly per tick from recv_ts (if available)
+            recv_ts = message.get("recv_ts")
+            if recv_ts and hasattr(self.clock, "set_from_recv_ts"):
+                self.clock.set_from_recv_ts(recv_ts)
+
             feeds = message.get("feeds", {})
             for instrument_key, feed in feeds.items():
                 
@@ -346,7 +366,7 @@ class UserTrader:
                                     exit_option_price = meta.get('ltp', 0)
                                     last_update = meta.get('last_update_time')
                                     ltp_source = "CACHED_LTP"
-                                    ltp_age_seconds = (datetime.now() - last_update).total_seconds() if last_update else 0.0
+                                    ltp_age_seconds = (self.clock.now() - last_update).total_seconds() if last_update else 0.0
                                     self.logger.warning(
                                         f"[EXIT] Using cached LTP for {self.active_trade.trade.symbol}: "
                                         f"{exit_option_price} (Age: {ltp_age_seconds:.2f}s)"
@@ -357,7 +377,7 @@ class UserTrader:
                                             exit_option_price = m.get('ltp', 0)
                                             last_update = m.get('last_update_time')
                                             ltp_source = "CACHED_LTP"
-                                            ltp_age_seconds = (datetime.now() - last_update).total_seconds() if last_update else 0.0
+                                            ltp_age_seconds = (self.clock.now() - last_update).total_seconds() if last_update else 0.0
                                             self.logger.warning(
                                                 f"[EXIT] Using cached LTP for {self.active_trade.trade.symbol}: "
                                                 f"{exit_option_price} (Age: {ltp_age_seconds:.2f}s)"
@@ -394,7 +414,7 @@ class UserTrader:
                             
                             # Update Persistence
                             self.active_trade.trade.status = TradeStatus.CLOSED
-                            self.active_trade.trade.exit.time = datetime.now()
+                            self.active_trade.trade.exit.time = self.clock.now()
                             self.active_trade.trade.exit.price = float(exit_option_price)
                             self.active_trade.trade.exit.order_id = exit_resp.get("data", {}).get("order_id")
                             self.active_trade.trade.exit.reason = reason
@@ -402,7 +422,7 @@ class UserTrader:
                             self.active_trade.trade.exit.ltp_age_seconds = float(ltp_age_seconds)
                             self.active_trade.trade.pnl.absolute = float(pnl_amt)
                             
-                            db = await get_database()
+                            db = await self._get_database()
                             await db.trades.update_one(
                                 {"id": self.active_trade.trade.id},
                                 {"$set": self.active_trade.trade.model_dump()},
@@ -413,7 +433,7 @@ class UserTrader:
 
                             # Start SL cooldown timer to prevent immediate re-entry
                             if reason == "STOP_LOSS" or pnl_amt < 0:
-                                self.last_sl_time = datetime.now()
+                                self.last_sl_time = self.clock.now()
                                 self.consecutive_losses += 1
 
                                 # Phase 6: compute dynamic cooldown duration (20m on 2+ losses, 5m on 1 loss)
@@ -455,7 +475,7 @@ class UserTrader:
                                     f"({self.active_trade.trade.symbol}) remains in status {self.active_trade.trade.status} "
                                     f"at market close (15:30 IST)!"
                                 )
-                            db = await get_database()
+                            db = await self._get_database()
                             today_start = datetime.combine(candle['timestamp'].date(), datetime.min.time())
                             cursor = db.trades.find({
                                 "user_id": self.user_id,
@@ -483,10 +503,10 @@ class UserTrader:
                         
                         if signal:
                             # Log Signal for Audit
-                            db = await get_database()
+                            db = await self._get_database()
                             signal_record = {
                                 "user_id": self.user_id,
-                                "timestamp": datetime.now(),
+                                "timestamp": self.clock.now(),
                                 "instrument": instrument_key,
                                 "candle": candle,
                                 "signal_data": signal,
@@ -510,7 +530,7 @@ class UserTrader:
 
         # SL Cooldown Check: block re-entry for the computed cooldown window
         if self.last_sl_time is not None:
-            elapsed_min = (datetime.now() - self.last_sl_time).total_seconds() / 60
+            elapsed_min = (self.clock.now() - self.last_sl_time).total_seconds() / 60
 
             if self.config.get("ENABLE_DYNAMIC_COOLDOWN", False):
                 if self.consecutive_losses >= 2:
@@ -793,7 +813,7 @@ class UserTrader:
         )
         
         # Save Initial Trade to DB
-        db = await get_database()
+        db = await self._get_database()
         await db.trades.insert_one(v_trade.model_dump())
         
         print(f"[OK] Trade Initialized (Order {order_id})")
@@ -872,7 +892,7 @@ class UserTrader:
             symbol_index, 
             pcr=pcr,
             oi_data={
-                "timestamp": datetime.now(),
+                "timestamp": self.clock.now(),
                 "pcr": pcr,
                 "call_oi": total_call_oi,
                 "put_oi": total_put_oi
@@ -890,10 +910,10 @@ class UserTrader:
         # 6. Save Market Snapshot (Detailed)
         state = self.analyzer._get_state(symbol_index)
         if state:
-            db = await get_database()
+            db = await self._get_database()
             snapshot = {
                 "user_id": self.user_id,
-                "timestamp": datetime.now(),
+                "timestamp": self.clock.now(),
                 "symbol": symbol_index,
                 "pcr": float(pcr),
                 "spot_price": float(market_status),
@@ -962,8 +982,8 @@ class UserTrader:
         
         # 0.5 CRASH RECOVERY: Resume Open Trades
         try:
-            db = await get_database()
-            today_start = datetime.combine(datetime.today(), datetime.min.time())
+            db = await self._get_database()
+            today_start = datetime.combine(self.clock.now().date(), datetime.min.time())
             open_trade_data = await db.trades.find_one({
                 "user_id": self.user_id, 
                 "status": {"$nin": [TradeStatus.CLOSED, TradeStatus.REJECTED, TradeStatus.CANCELLED, TradeStatus.ERROR]},
@@ -1010,7 +1030,7 @@ class UserTrader:
                  # We also need to init VWAP. 
                  # Simplified: Just calculating VWAP from last day would be enough or let it build up.
                  # Ideally, we loop through today's candles to build accumulation.
-                 today = datetime.now().date()
+                 today = self.clock.now().date()
                  todays_candles = [c for c in history if c['timestamp'].date() == today]
                  for c in todays_candles:
                      self.analyzer._calculate_vwap(state, c)
@@ -1035,12 +1055,13 @@ class UserTrader:
         chain_task = asyncio.create_task(self.update_option_chain_loop())
         self.bg_tasks.append(chain_task)
         
-        # Notify Node.js
-        await redis_manager.publish("trading:events", {
-            "type": "STATUS",
-            "user_id": self.user_id,
-            "data": {"status": "RUNNING", "msg": "Trading started successfully"}
-        })
+        # Notify Node.js (only in live mode)
+        if self._memory_db is None and not self.access_token.startswith("REPLAY"):
+            await redis_manager.publish("trading:events", {
+                "type": "STATUS",
+                "user_id": self.user_id,
+                "data": {"status": "RUNNING", "msg": "Trading started successfully"}
+            })
 
     async def stop(self):
         """Stop trading for this user"""
@@ -1063,8 +1084,8 @@ class UserTrader:
                 f"at session shutdown!"
             )
         try:
-            db = await get_database()
-            today_start = datetime.combine(datetime.today(), datetime.min.time())
+            db = await self._get_database()
+            today_start = datetime.combine(self.clock.now().date(), datetime.min.time())
             cursor = db.trades.find({
                 "user_id": self.user_id,
                 "created_at": {"$gte": today_start},
@@ -1091,11 +1112,12 @@ class UserTrader:
             task.cancel()
         self.bg_tasks = []
         
-        await redis_manager.publish("trading:events", {
-            "type": "STATUS",
-            "user_id": self.user_id,
-            "data": {"status": "STOPPED", "msg": "Trading stopped"}
-        })
+        if self._memory_db is None and not self.access_token.startswith("REPLAY"):
+            await redis_manager.publish("trading:events", {
+                "type": "STATUS",
+                "user_id": self.user_id,
+                "data": {"status": "STOPPED", "msg": "Trading stopped"}
+            })
 
 class TradingManager:
     def __init__(self):

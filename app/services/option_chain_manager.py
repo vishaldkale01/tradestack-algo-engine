@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 from app.database import get_database
 from app.services.market_data_service import MarketDataService
 from app.utils.logger import CustomLogger
+from app.utils.clock import IClock, system_clock
 
 
 class OptionChainManager:
@@ -38,6 +39,7 @@ class OptionChainManager:
         analyzer,            # TrendAnalyzer — injected
         config: dict,
         logger: CustomLogger,
+        clock: Optional[IClock] = None,
     ):
         self.user_id = user_id
         self.target_symbol = target_symbol
@@ -46,6 +48,7 @@ class OptionChainManager:
         self.analyzer = analyzer
         self.config = config
         self.logger = logger
+        self.clock = clock or system_clock
 
         self.strike_metadata: Dict[str, dict] = {}
         self.strike_map: Dict[str, str] = {}
@@ -128,7 +131,7 @@ class OptionChainManager:
             symbol_index,
             pcr=pcr,
             oi_data={
-                "timestamp": datetime.now(),
+                "timestamp": self.clock.now(),
                 "pcr": pcr,
                 "call_oi": total_call_oi,
                 "put_oi": total_put_oi,
@@ -149,7 +152,7 @@ class OptionChainManager:
             db = await get_database()
             snapshot = {
                 "user_id": self.user_id,
-                "timestamp": datetime.now(),
+                "timestamp": self.clock.now(),
                 "symbol": symbol_index,
                 "pcr": float(pcr),
                 "spot_price": float(market_status),
@@ -217,7 +220,7 @@ class OptionChainManager:
         for label, meta in self.strike_metadata.items():
             if meta.get('instrument_key') == instrument_key:
                 meta['ltp'] = ltp
-                meta['last_update_time'] = last_update_time or datetime.now()
+                meta['last_update_time'] = last_update_time or self.clock.now()
                 if depth is not None:
                     meta['depth'] = depth
                 break

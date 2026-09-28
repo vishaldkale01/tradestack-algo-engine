@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 from typing import Tuple, Optional
 from app.services.redis_manager import redis_manager
+from app.utils.clock import IClock, system_clock
 
 class RiskEngine:
     """
@@ -12,25 +13,41 @@ class RiskEngine:
     - Kill Switch Status
     """
     
-    def __init__(self, user_id: str, total_capital: float = 100000.0, max_risk_per_trade_pct: float = 0.02, max_daily_loss_pct: float = 0.05):
+    def __init__(
+        self,
+        user_id: str,
+        total_capital: float = 100000.0,
+        max_risk_per_trade_pct: float = 0.02,
+        max_daily_loss_pct: float = 0.05,
+        clock: Optional[IClock] = None,
+        in_memory: bool = False
+    ):
         self.user_id = user_id
         self.total_capital = total_capital
         self.max_risk_per_trade_pct = max_risk_per_trade_pct
         self.max_daily_loss_pct = max_daily_loss_pct
+        self.clock = clock or system_clock
+        self.in_memory = in_memory
+        self._local_stats = {"trades": 0, "pnl": 0.0, "locked": False}
         
         # Redis Keys
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = self.clock.now().strftime("%Y-%m-%d")
         self.KEY_PREFIX = f"risk:{user_id}:{today_str}"
         self.KEY_TRADES = f"{self.KEY_PREFIX}:trades"
         self.KEY_PNL = f"{self.KEY_PREFIX}:pnl"
         self.KEY_LOCKED = f"{self.KEY_PREFIX}:locked"
 
     async def _ensure_connection(self):
+        if self.in_memory:
+            return
         if not redis_manager.redis:
             await redis_manager.connect()
 
     async def get_stats(self) -> dict:
-        """Fetch current risk stats from Redis"""
+        """Fetch current risk stats from Redis or local in-memory store"""
+        if self.in_memory:
+            return dict(self._local_stats)
+
         await self._ensure_connection()
         
         trades = await redis_manager.redis.get(self.KEY_TRADES) or 0
@@ -81,6 +98,14 @@ class RiskEngine:
 
     async def record_trade(self, pnl: float):
         """Update stats after a trade closes"""
+        if self.in_memory:
+            self._local_stats["trades"] += 1
+            self._local_stats["pnl"] += float(pnl)
+            max_daily_loss = self.total_capital * self.max_daily_loss_pct
+            if self._local_stats["pnl"] <= -max_daily_loss:
+                await self.lock_trading(f"Capital Drawdown Limit Hit: {self._local_stats['pnl']}")
+            return
+
         await self._ensure_connection()
         
         # Increment trade count
@@ -100,6 +125,11 @@ class RiskEngine:
 
     async def lock_trading(self, reason: str = ""):
         """Force enable Kill Switch"""
+        if self.in_memory:
+            self._local_stats["locked"] = True
+            print(f"[ALERT] TRADING LOCKED (IN-MEMORY) for {self.user_id}: {reason}")
+            return
+
         await self._ensure_connection()
         await redis_manager.redis.set(self.KEY_LOCKED, "1")
         await redis_manager.redis.expire(self.KEY_LOCKED, 86400) # 24 hours
@@ -107,5 +137,9 @@ class RiskEngine:
 
     async def reset(self):
         """Manual reset (for testing/admin)"""
+        if self.in_memory:
+            self._local_stats = {"trades": 0, "pnl": 0.0, "locked": False}
+            return
+
         await self._ensure_connection()
         await redis_manager.redis.delete(self.KEY_TRADES, self.KEY_PNL, self.KEY_LOCKED)
