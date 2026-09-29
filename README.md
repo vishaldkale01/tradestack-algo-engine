@@ -5,7 +5,8 @@
 > **Primary Assets**: Bank Nifty (`NSE_INDEX|Nifty Bank`) & Nifty 50 (`NSE_INDEX|Nifty 50`) Weekly Options  
 > **Runtime**: Python 3.10+ / FastAPI / Redis / MongoDB  
 > **Default Execution Mode**: `PAPER_TRADING = True` (Simulated execution with live market data)  
-> **Detailed System Architecture**: [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md)
+> **System Architecture**: [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md)  
+> **Market Data Capture & Replay Engine**: [MARKET_DATA_RECORDER_AND_REPLAY_ENGINE.md](MARKET_DATA_RECORDER_AND_REPLAY_ENGINE.md) (Full spec on async Parquet capture, unified clock abstraction, and depth-aware fill simulation)
 
 ---
 
