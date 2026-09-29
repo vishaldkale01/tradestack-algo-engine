@@ -134,12 +134,68 @@ class TestOrderBookFillSimulator(unittest.TestCase):
         clock.set_from_recv_ts(100.120)
         sim.update_book(ikey, depth_t2, ltp=205.5, recv_ts=100.120)
 
-        # Order must be executed against the post-latency book
+        # Order must be executed against the resting book as of T+100ms (Ask = Rs. 205.0 from T=100.050)
         self.assertEqual(len(sim.in_flight_orders), 0)
         self.assertEqual(len(sim.fill_audit_log), 1)
         fill = sim.fill_audit_log[0]
         self.assertEqual(fill.order_id, ord_id)
-        self.assertEqual(fill.avg_fill_price, 205.5) # Executed against post-latency ask
+        self.assertEqual(fill.avg_fill_price, 205.0) # Executed against last-known book as of T+100ms
+        self.assertEqual(fill.latency_ms, 100.0)
+
+    def test_07_live_timer_latency_execution_without_ticks(self):
+        """
+        In live wall-clock mode (SystemClock), an internal timer must fire at exactly
+        T + latency, filling the order against the resting book even if ZERO new ticks arrive.
+        """
+        async def run_live_test():
+            sim = OrderBookFillSimulator(latency_ms=50.0) # 50ms latency
+            ikey = "NSE_FO|69763"
+            depth = [{"bp": 150.0, "bq": 100, "ap": 151.0, "aq": 100}]
+            sim.update_book(ikey, depth, ltp=151.0)
+
+            # Place order
+            res = await sim.place_order(ikey, "BUY", quantity=30, order_type="MARKET")
+            ord_id = res["data"]["order_id"]
+            self.assertEqual(len(sim.in_flight_orders), 1)
+
+            # Wait 80ms (past the 50ms latency) WITHOUT any new ticks arriving
+            await asyncio.sleep(0.080)
+
+            # Order must have executed automatically via internal timer
+            self.assertEqual(len(sim.in_flight_orders), 0)
+            self.assertEqual(len(sim.fill_audit_log), 1)
+            fill = sim.fill_audit_log[0]
+            self.assertEqual(fill.order_id, ord_id)
+            self.assertEqual(fill.avg_fill_price, 151.0)
+            self.assertEqual(fill.status, "FILLED")
+
+        asyncio.run(run_live_test())
+
+    def test_08_advance_time_evaluates_fill_without_new_ticks(self):
+        """
+        In replay mode, advance_time evaluates pending orders at exactly T+latency
+        even when no market ticks arrive during a feed silence gap.
+        """
+        clock = SimulationClock()
+        clock.set_from_recv_ts(100.0)
+        sim = OrderBookFillSimulator(clock=clock, latency_ms=100.0)
+        ikey = "NSE_FO|69764"
+
+        # Book at T=100.0
+        depth = [{"bp": 300.0, "bq": 60, "ap": 301.0, "aq": 60}]
+        sim.update_book(ikey, depth, ltp=301.0, recv_ts=100.0)
+
+        # Place order at T=100.0 (Due at T=100.100)
+        res = asyncio.run(sim.place_order(ikey, "BUY", quantity=30, order_type="MARKET"))
+        self.assertEqual(len(sim.in_flight_orders), 1)
+
+        # Feed silence gap: no ticks arrive. Simulator time advances to T=100.100
+        fills = sim.advance_time(100.100)
+
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(len(sim.in_flight_orders), 0)
+        self.assertEqual(fills[0].avg_fill_price, 301.0)
+        self.assertEqual(fills[0].filled_qty, 30)
 
     def test_04_itemized_statutory_and_brokerage_fees(self):
         """
@@ -214,6 +270,51 @@ class TestOrderBookFillSimulator(unittest.TestCase):
         fill = res.get("fill")
         self.assertIsNotNone(fill)
         self.assertEqual(fill.avg_fill_price, 101.0)
+
+    def test_09_feed_silence_gap_fill_at_exact_t_plus_latency(self):
+        """
+        Synthetically replays a massive 31.5s feed silence gap with an order in-flight:
+        1. At T=100.0s: Order placed with 100ms latency (Due at T=100.100s).
+           Book before gap: Ask 1 = Rs. 200.0 (50 qty), Bid 1 = Rs. 199.0.
+        2. Feed silence: NO ticks arrive for 31.5 seconds.
+        3. Next tick arrives at T=131.500s (31.5s later) with a radically shifted book:
+           Ask 1 = Rs. 225.0, Bid 1 = Rs. 224.0.
+        4. Simulator MUST evaluate the order at exactly T+100ms (T=100.100s) against the
+           pre-gap resting book (Rs. 200.0), NOT against the post-gap book (Rs. 225.0).
+        5. Verify fill price is Rs. 200.0, filled_at is T=100.100s, and latency is exactly 100ms.
+        """
+        clock = SimulationClock()
+        clock.set_from_recv_ts(100.0)
+        sim = OrderBookFillSimulator(clock=clock, latency_ms=100.0)
+        ikey = "NSE_FO|69765"
+
+        # 1. Resting book before the gap at T=100.0s
+        depth_before_gap = [{"bp": 199.0, "bq": 50, "ap": 200.0, "aq": 50}]
+        sim.update_book(ikey, depth_before_gap, ltp=200.0, recv_ts=100.0)
+
+        # 2. Place order at T=100.0s
+        res = asyncio.run(sim.place_order(ikey, "BUY", quantity=30, order_type="MARKET"))
+        ord_id = res["data"]["order_id"]
+        self.assertEqual(len(sim.in_flight_orders), 1)
+
+        # 3. 31.5s feed silence gap expires. The first tick after gap arrives at T=131.500s
+        depth_after_gap = [{"bp": 224.0, "bq": 50, "ap": 225.0, "aq": 50}]
+        clock.set_from_recv_ts(131.5)
+        sim.update_book(ikey, depth_after_gap, ltp=225.0, recv_ts=131.5)
+
+        # 4. Verify order executed against the pre-gap resting book at T=100.100s
+        self.assertEqual(len(sim.in_flight_orders), 0)
+        self.assertEqual(len(sim.fill_audit_log), 1)
+        fill = sim.fill_audit_log[0]
+        self.assertEqual(fill.order_id, ord_id)
+        self.assertEqual(fill.avg_fill_price, 200.0) # Pre-gap price, NOT 225.0!
+        self.assertEqual(fill.latency_ms, 100.0)
+        self.assertEqual(fill.status, "FILLED")
+        self.assertEqual(fill.filled_qty, 30)
+
+        # Verify book after order execution has been updated with post-gap quotes
+        book = sim.get_or_create_book(ikey)
+        self.assertEqual(book.asks[0].price, 225.0)
 
 
 if __name__ == "__main__":

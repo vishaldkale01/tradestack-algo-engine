@@ -23,8 +23,9 @@ from typing import Dict, List, Any, Optional, Union
 import uuid
 import math
 import time
+import asyncio
 
-from app.utils.clock import IClock, system_clock
+from app.utils.clock import IClock, system_clock, SystemClock, SimulationClock, IST
 from app.utils.logger import CustomLogger
 
 
@@ -267,11 +268,24 @@ class OrderBookFillSimulator:
         self.in_flight_orders: List[InFlightOrder] = []
         self.passive_orders: Dict[str, PassiveLimitOrder] = {}
         self.fill_audit_log: List[FillResult] = []
+        self.live_tasks: List[asyncio.Task] = []
+
+    def _is_live_clock(self) -> bool:
+        """Check if simulator is running with real wall clock rather than virtual simulation clock."""
+        return isinstance(self.clock, SystemClock) or (self.clock == system_clock)
 
     def get_or_create_book(self, instrument_key: str) -> OrderBookState:
         if instrument_key not in self.books:
             self.books[instrument_key] = OrderBookState(instrument_key)
         return self.books[instrument_key]
+
+    def advance_time(self, current_ts: Union[int, float]) -> List[FillResult]:
+        """
+        Advance virtual event time in replay/simulation and evaluate any in-flight
+        orders whose arrival time (T+latency) has elapsed, using the last-known book state.
+        """
+        ts_sec = self._to_epoch_sec(current_ts)
+        return self._process_in_flight_queue(current_ts=ts_sec)
 
     def update_book(
         self,
@@ -282,16 +296,20 @@ class OrderBookFillSimulator:
     ) -> None:
         """
         Ingest a live depth tick into the simulated order book.
-        Also triggers evaluation of in-flight orders that have reached their latency arrival time.
+        Evaluates any pending in-flight orders that arrived AT or BEFORE this tick's timestamp (ts_sec)
+        BEFORE applying this tick's quotes to the order book. This ensures orders arriving at T+latency
+        are evaluated against the last-known book state as of T+latency, independent of when the next tick arrives.
         """
         ts_sec = self._to_epoch_sec(recv_ts) if recv_ts is not None else self.clock.time()
+
+        # 1. Process pending in-flight orders due at or before this tick timestamp (using resting book)
+        self._process_in_flight_queue(current_ts=ts_sec)
+
+        # 2. Update book state with the new quotes from this tick
         book = self.get_or_create_book(instrument_key)
         book.update_from_quotes(depth_quotes, ltp=ltp, ts=ts_sec)
 
-        # Process queued in-flight orders whose arrival time <= current event time
-        self._process_in_flight_queue(current_ts=ts_sec)
-
-        # Process active passive limit orders
+        # 3. Process active passive limit orders against updated book
         self._process_passive_orders(instrument_key=instrument_key, current_ts=ts_sec)
 
     def _to_epoch_sec(self, recv_ts: Union[int, float]) -> float:
@@ -366,11 +384,30 @@ class OrderBookFillSimulator:
         # Otherwise enqueue for arrival at placed_at_ts + latency_sec
         self.in_flight_orders.append(in_flight)
 
+        # In live wall-clock mode, schedule an async timer to evaluate fill exactly at T+latency
+        # using whatever book is known at that moment, independent of tick arrivals.
+        if self._is_live_clock():
+            try:
+                loop = asyncio.get_running_loop()
+                task = loop.create_task(self._schedule_live_order_arrival(in_flight))
+                self.live_tasks.append(task)
+            except RuntimeError:
+                pass
+
         return {
             "status": "success",
             "data": {"order_id": order_id},
             "simulated": True
         }
+
+    async def _schedule_live_order_arrival(self, order: InFlightOrder) -> Optional[FillResult]:
+        """Live trading timer: fires exactly at T+latency against the last-known order book."""
+        await asyncio.sleep(self.latency_sec)
+        for i, o in enumerate(self.in_flight_orders):
+            if o.order_id == order.order_id:
+                self.in_flight_orders.pop(i)
+                return self._execute_order_arrival(o)
+        return None
 
     async def cancel_order(self, order_id: str) -> bool:
         """Cancel an open or in-flight order."""
@@ -415,7 +452,7 @@ class OrderBookFillSimulator:
             return {"status": "success", "data": self.orders[order_id]}
         return {"status": "success", "data": list(self.orders.values())}
 
-    def _process_in_flight_queue(self, current_ts: float) -> None:
+    def _process_in_flight_queue(self, current_ts: float) -> List[FillResult]:
         """Process in-flight orders whose latency delay has elapsed."""
         ready_orders = []
         remaining_in_flight = []
@@ -428,8 +465,11 @@ class OrderBookFillSimulator:
 
         self.in_flight_orders = remaining_in_flight
 
+        fills = []
         for o in ready_orders:
-            self._execute_order_arrival(o)
+            fill_res = self._execute_order_arrival(o)
+            fills.append(fill_res)
+        return fills
 
     def _execute_order_arrival(self, order: InFlightOrder) -> FillResult:
         """Execute order arrival against the current order book state."""
@@ -534,7 +574,13 @@ class OrderBookFillSimulator:
             instrument_type="OPT"
         )
 
-        filled_iso = self.clock.now().isoformat()
+        # Determine filled timestamp: exact arrival timestamp T + latency
+        try:
+            arrival_dt = datetime.fromtimestamp(order.arrival_ts, tz=timezone.utc).astimezone(IST).replace(tzinfo=None)
+            filled_iso = arrival_dt.isoformat()
+        except Exception:
+            filled_iso = self.clock.now().isoformat()
+
         fill_res = FillResult(
             order_id=order.order_id,
             instrument_key=order.instrument_key,

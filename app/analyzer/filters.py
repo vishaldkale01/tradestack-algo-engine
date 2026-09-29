@@ -333,8 +333,8 @@ def check_l2_dual_guard(
         return False, "BLOCKED: Level-2 Quotes Array Empty"
 
     top_quote = quotes[0]
-    best_bid = float(top_quote.get("bp", 0.0))
-    best_ask = float(top_quote.get("ap", 0.0))
+    best_bid = float(top_quote.get("bp") or top_quote.get("bidP") or top_quote.get("bidPrice") or 0.0)
+    best_ask = float(top_quote.get("ap") or top_quote.get("askP") or top_quote.get("askPrice") or 0.0)
 
     if best_bid <= 0 or best_ask <= 0:
         return False, "BLOCKED: Invalid Best Bid/Ask Price"
@@ -346,8 +346,8 @@ def check_l2_dual_guard(
         return False, f"BLOCKED by L2 Dual Guard: Option Spread ₹{spread:.2f} exceeds Max ₹{max_allowed_spread:.2f}"
 
     # 2. Bid/Ask Imbalance Gate (Top-5 Depth)
-    total_bid_qty = sum(float(q.get("bq", 0)) for q in quotes[:5])
-    total_ask_qty = sum(float(q.get("aq", 0)) for q in quotes[:5])
+    total_bid_qty = sum(float(q.get("bq") or q.get("bidQ") or q.get("bidQuantity") or 0) for q in quotes[:5])
+    total_ask_qty = sum(float(q.get("aq") or q.get("askQ") or q.get("askQuantity") or 0) for q in quotes[:5])
 
     total_depth = total_bid_qty + total_ask_qty
     if total_depth <= 0:
