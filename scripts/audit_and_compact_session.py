@@ -118,7 +118,11 @@ def audit_and_compact_session(
             if len(d_obj) < 5:
                 fewer_than_5_levels += 1
             for quote in d_obj:
-                if quote.get('bidQ', 0) == 0 or quote.get('askQ', 0) == 0 or quote.get('bq', 0) == 0 or quote.get('aq', 0) == 0:
+                bq = int(quote.get('bidQ') or quote.get('bq') or quote.get('bidQuantity') or 0)
+                aq = int(quote.get('askQ') or quote.get('aq') or quote.get('askQuantity') or 0)
+                bp = float(quote.get('bidP') or quote.get('bp') or quote.get('bidPrice') or 0.0)
+                ap = float(quote.get('askP') or quote.get('ap') or quote.get('askPrice') or 0.0)
+                if bq <= 0 or aq <= 0 or bp <= 0 or ap <= 0:
                     zero_qty_in_depth += 1
         except Exception:
             pass
