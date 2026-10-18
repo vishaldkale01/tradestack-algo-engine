@@ -3,7 +3,7 @@
 > **Version**: 3.0  
 > **Platform**: Upstox V2 REST API + V3 Protobuf WebSocket  
 > **Primary Assets**: Bank Nifty (`NSE_INDEX|Nifty Bank`) & Nifty 50 (`NSE_INDEX|Nifty 50`) Weekly Options  
-> **Runtime**: Python 3.10+ / FastAPI / Redis / MongoDB  
+> **Runtime**: Python 3.12+ / FastAPI / Redis / MongoDB
 > **Default Execution Mode**: `PAPER_TRADING = True` (Simulated execution with live market data)  
 > **System Architecture**: [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md)  
 > **Market Data Capture & Replay Engine**: [MARKET_DATA_RECORDER_AND_REPLAY_ENGINE.md](MARKET_DATA_RECORDER_AND_REPLAY_ENGINE.md) (Full spec on async Parquet capture, unified clock abstraction, and depth-aware fill simulation)
@@ -18,7 +18,7 @@ It combines:
 - A multi-strategy pipeline of **11 Strategy Pattern classes** producing **16 named setups**.
 - A **13-stage filter and guard chain** (including HTF 15m trend rules and ALMA/ATR overextension guards).
 - An institutional NCFM scoring engine with **`MIN_SCORE = 7`** (Barry Johnson DMA standard).
-- Multi-tier position management: Break-Even (1.5x ATR), Partial Profit Booking (1.2x ATR), Trailing Stop (1.5x ATR tightened to 0.5x ATR), and real-time adverse Momentum Exits.
+- Multi-tier position management: 1.0x ATR stop loss, 1.0x ATR break-even, 1.2x ATR partial booking, 1.5x ATR trailing stop, and real-time adverse momentum exits.
 - Strict risk limits: 5% daily loss auto kill-switch, 5-minute fixed post-SL cooldown, and market-depth/spread order book validation.
 
 ---
@@ -89,9 +89,9 @@ The system pre-warms with **10 days of 1-minute historical data** via Upstox RES
 ## 4. Execution Engine
 
 ### 4.1 Execution Modes
-The system supports two distinct trading environments, configurable per user session:
-- **Virtual (Paper) Trading** (`PAPER_TRADING = True`, default): Executes full real-time market analysis, strike selection, depth validation, and state machine tracking, but simulates fills locally without placing live broker orders.
-- **Live Trading**: Executes real orders directly with the Upstox broker API using OAuth access tokens.
+The current public session API supports two non-live environments:
+- **Virtual/Paper Trading** (`PAPER_TRADING = True`, default): Executes full real-time market analysis, strike selection, depth validation, and state-machine tracking, but simulates fills locally without placing broker orders.
+- **Live execution** is not enabled by the current public API contract. Broker order components exist in the codebase, but Live mode requires a separately verified rollout covering authentication, fills, partial fills, order modification, exits, and broker reconciliation.
 
 ### 4.2 Order Lifecycle & Order Types
 - **Entry Orders**: Submitted as **`LIMIT`** orders with a **2% slippage buffer** above live option LTP (`round(option_ltp * 1.02, 1)`), falling back to `MARKET` only if live option LTP is unavailable.
@@ -100,10 +100,10 @@ The system supports two distinct trading environments, configurable per user ses
 - **Dynamic Lot Sizing**: 30 contracts/lot for Bank Nifty, 75 contracts/lot for Nifty 50, with ceiling lot rounding to prevent fractional lots.
 
 ### 4.3 Trade Management Rules (`ActiveTradeContext`)
-- **Initial Risk**: Stop Loss = Entry $\pm 1.5 \times \text{ATR}$; Target = Entry $\pm 2.25 \times \text{ATR}$ (>1.5 Reward:Risk).
-- **Break-Even**: At **$1.5 \times \text{ATR}$** MFE, SL is moved to entry price.
+- **Initial Risk**: Stop Loss = Entry $\pm 1.0 \times \text{ATR}$; Target = Entry $\pm 2.0 \times \text{ATR}$.
+- **Break-Even**: At **$1.0 \times \text{ATR}$** MFE, SL is moved to entry price.
 - **Partial Exit**: At **$1.2 \times \text{ATR}$** MFE, closes 50% of the position if holding $\ge 2$ lots (safely skipped for 1-lot positions).
-- **Trailing Stop**: Activates at **$1.5 \times \text{ATR}$** MFE. Trails by $1.5 \times \text{ATR}$, which **tightens to $0.5 \times \text{ATR}$** once target is reached.
+- **Trailing Stop**: Activates at **$1.5 \times \text{ATR}$** MFE and trails by $1.5 \times \text{ATR}$.
 - **Real-Time Momentum Exit**: Closes position immediately if 5-EMA slope or MACD histogram slope turns adverse.
 - **Late-Day Force Exit**: At **15:20 IST** (`FORCE_EXIT_ALL_AT`), any open trade triggers `EXIT_ALL` at market, and pending entry orders are cancelled.
 
@@ -124,9 +124,15 @@ Backed by **Redis** with persistent keys:
 
 ### 6.1 MongoDB Collections
 - **`trades`**: Stores full lifecycle of every trade (Entry/Exit price, order IDs, PnL, exit reasons, LTP source, quote staleness).
+- **`signals`**: Stores strategy decisions, signal context, session/strategy identifiers, setup, indicators, rejection reasons, and opportunity IDs.
 - **`candles`**: Stores 1-minute historical candle records for replay and analysis.
 - **`daily_summaries`**: Pre-aggregated daily user metrics and PnL logs.
 - **In-Memory Diagnostics Store**: Stores per-candle evaluation metrics and rejection reasons ([`app/analyzer/diagnostics.py`](app/analyzer/diagnostics.py)).
+
+### 6.2 Redis and Parquet recordings
+Redis provides execution-service coordination, cached session state, and short-lived risk locks. It is not the historical source for dashboard analytics; persisted paper history is read from MongoDB.
+
+The market-data recorder writes tick and depth events to date-partitioned Parquet recordings under `data/market_data/`. Session manifests track coverage, dropped events, and completeness. The replay/backtest tools consume these recordings with the shared clock and depth-aware fill simulation. Incomplete recordings are excluded from primary performance analysis.
 
 ---
 
@@ -157,7 +163,7 @@ An optional **Gemini 1.5 Flash** integration serves as a "Senior Trader" verific
 ## 9. Operational Guide (Getting Started)
 
 ### 9.1 Prerequisites
-1. **Environment**: Python 3.10+
+1. **Environment**: Python 3.12+
 2. **Databases**:
    - **Redis**: Running on `localhost:6379`.
    - **MongoDB**: Running on `localhost:27017`.
@@ -198,7 +204,7 @@ curl -X POST "http://localhost:8000/start-trading" \
        "USE_AI_VALIDATION": false
      }'
 ```
-*(Setting `trade_mode: "VIRTUAL"` runs in simulated paper trading mode; `"LIVE"` executes real Upstox orders).*
+*(Setting `trade_mode: "VIRTUAL"` runs in simulated paper trading mode. The public API currently rejects `"LIVE"`; do not use live orders.)*
 
 To stop the session:
 ```bash
