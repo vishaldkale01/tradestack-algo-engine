@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from app.database import get_database
+from app.analyzer.decision_outcome import normalize_decision_outcome
 from app.services.market_data_service import MarketDataService
 from app.utils.logger import CustomLogger
 from app.utils.clock import IClock, system_clock
@@ -111,7 +112,8 @@ class OptionChainManager:
                     trade_type = active_trade.trade.trade_type
                     self.strike_metadata[active_label] = {
                         "instrument_key": active_key,
-                        "ltp": active_trade.trade.entry.price or 0,
+                        "ltp": 0.0,
+                        "last_update_time": None,
                         "type": trade_type.name if hasattr(trade_type, "name") else str(trade_type),
                     }
                 if active_key not in sub_keys:
@@ -150,6 +152,35 @@ class OptionChainManager:
         state = self.analyzer._get_state(symbol_index)
         if state:
             db = await get_database()
+            indicators_data = dict(state.last_indicators) if state.last_indicators else {}
+            if state.vwap['cum_vol'] > 0:
+                indicators_data["vwap"] = float(state.vwap['cum_pv'] / state.vwap['cum_vol'])
+
+            # Calculate indicator freshness
+            now_dt = self.clock.now()
+            ind_ts = indicators_data.get("timestamp")
+            if ind_ts:
+                try:
+                    if isinstance(ind_ts, str):
+                        ind_dt = datetime.fromisoformat(ind_ts)
+                    elif isinstance(ind_ts, (int, float)):
+                        ind_dt = datetime.fromtimestamp(ind_ts / 1000 if ind_ts > 1e11 else ind_ts)
+                    else:
+                        ind_dt = ind_ts
+                    if hasattr(ind_dt, "tzinfo") and ind_dt.tzinfo:
+                        ind_dt = ind_dt.replace(tzinfo=None)
+                    if hasattr(now_dt, "tzinfo") and now_dt.tzinfo:
+                        now_dt = now_dt.replace(tzinfo=None)
+                    ind_age_seconds = max((now_dt - ind_dt).total_seconds(), 0.0)
+                except Exception:
+                    ind_age_seconds = 0.0
+            else:
+                ind_age_seconds = 999.0
+
+            indicators_data["indicators_age_seconds"] = ind_age_seconds
+            indicators_data["indicators_stale"] = ind_age_seconds > 180.0
+
+            decision, rejection_reason = normalize_decision_outcome(state.last_rejection_reason)
             snapshot = {
                 "user_id": self.user_id,
                 "timestamp": self.clock.now(),
@@ -157,11 +188,10 @@ class OptionChainManager:
                 "pcr": float(pcr),
                 "spot_price": float(market_status),
                 "cpr": state.cpr if state.cpr.get('pivot', 0) > 0 else None,
-                "indicators": state.last_indicators,
-                "rejection_reason": state.last_rejection_reason,
+                "indicators": indicators_data,
+                "decision": decision,
+                "rejection_reason": rejection_reason,
             }
-            if state.vwap['cum_vol'] > 0:
-                snapshot["indicators"]["vwap"] = float(state.vwap['cum_pv'] / state.vwap['cum_vol'])
             await db.snapshots.insert_one(snapshot)
 
         return sub_keys

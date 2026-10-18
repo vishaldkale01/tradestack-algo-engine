@@ -39,10 +39,10 @@ class RiskParams(BaseModel):
     target: Optional[float] = None
 
 class TradePnL(BaseModel):
-    absolute: float = 0.0
-    percentage: float = 0.0
+    absolute: Optional[float] = 0.0
+    percentage: Optional[float] = 0.0
     brokerage_est: float = 0.0
-    net_pnl: float = 0.0
+    net_pnl: Optional[float] = 0.0
 
 class VirtualTrade(BaseModel):
     """
@@ -52,10 +52,14 @@ class VirtualTrade(BaseModel):
     """
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), alias="trade_id")
     user_id: str
+    session_id: Optional[str] = None
+    strategy_version: Optional[str] = None
+    opportunity_id: Optional[str] = None
     symbol: str
     label: Optional[str] = None # e.g. "55000_PE"
     trade_type: TradeType
     mode: str = "PAPER"
+    fill_source: Optional[str] = None
     status: TradeStatus = TradeStatus.OPEN
     quantity: int = 1
     
@@ -102,6 +106,9 @@ class TradingSignal(BaseModel):
     """
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), alias="_id")
     user_id: str
+    session_id: Optional[str] = None
+    strategy_version: Optional[str] = None
+    opportunity_id: Optional[str] = None
     instrument_key: str
     timestamp: datetime = Field(default_factory=datetime.now)
     strategy: str
@@ -142,6 +149,8 @@ class MarketSnapshot(BaseModel):
     symbol: str
     timestamp: datetime = Field(default_factory=datetime.now)
     spot_price: float
+    decision: Optional[str] = None
+    rejection_reason: Optional[str] = None
     option_chain_summary: OptionChainSummary = Field(default_factory=OptionChainSummary)
     cpr: CPRLevels = Field(default_factory=CPRLevels)
 

@@ -56,6 +56,9 @@ class MarketState:
     # Snapshot of last computed indicators (for external inspection)
     last_indicators: Dict = field(default_factory=dict)
 
+    # Audit details for the most recently completed candle evaluation.
+    last_evaluation: Optional[Dict] = None
+
     # Reason the last analysis was rejected/neutral
     last_rejection_reason: str = "N/A"
 

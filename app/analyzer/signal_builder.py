@@ -28,6 +28,7 @@ def build_neutral_placeholder(
     ctx.state.last_rejection_reason = rejection_reason
     return {
         "signal": "NEUTRAL",
+        "decision": "REJECTED",
         "setup": setup,
         "rejection_reason": rejection_reason,
         "original_signal": original_direction,
@@ -71,6 +72,8 @@ def build_signal(
 
     res = {
         "signal": signal,
+        "decision": "SIGNAL_GENERATED",
+        "rejection_reason": None,
         "setup": setup,
         "confidence": score,
         "entry_price": ctx.current_price,

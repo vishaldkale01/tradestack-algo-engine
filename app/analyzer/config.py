@@ -22,6 +22,9 @@ EOD_AUDIT_AT       = "15:30"
 # Core trading parameters
 # ---------------------------------------------------------------------------
 class Config:
+    # Explicit identifier for audit/replay comparisons.  Bump only when the
+    # effective strategy implementation or its defaults change.
+    STRATEGY_VERSION = "strategy-v2026.10.15"
     # Risk & Strategy
     ATR_PERIOD        = 14
     ATR_MIN_THRESHOLD = 5.0
@@ -52,10 +55,20 @@ DEFAULT_CONFIG: dict = {
     "ENABLE_EXHAUSTION_BYPASS":   False,
     "ENABLE_HTF_CONFIRMATION":    True,   # Multi-Timeframe 15m Trend Gate
     "ENABLE_RSI_BARRIER":         True,   # Reject BUY_PUT < 28 RSI / BUY_CALL > 72 RSI
+    "ENABLE_OPENING_TREND_RSI_EXCEPTION": True,
+    "OPENING_TREND_RSI_MAX":      80.0,
+    "OPENING_TREND_MIN_ADX":      30.0,
+    "ENABLE_OPENING_RANGE_ENTRY": False,
+    "OPENING_RANGE_START":        "09:20",
+    "OPENING_RANGE_END":          "10:00",
     "MIN_5BAR_AVG_RANGE":         16.0,   # Minimum 5-bar candle range (points)
     "VWAP_BOUNCE_ALLOWED_START":  "09:30",
     "VWAP_BOUNCE_ALLOWED_END":    "14:30",
     "REVERSAL_ALLOWED_START":     "09:30",
+    # Reversal formations need a directional reclaim before they can open a
+    # position.  This prevents a high pattern score from overriding a weak
+    # trend (for example the 10:35 DOUBLE_BOTTOM entry on 2026-10-13).
+    "ENABLE_DOUBLE_BOTTOM_CONFIRMATION": True,
     "REVERSAL_SETUPS_TO_FILTER": [
         "ST_REVERSAL", "HS_BOTTOM", "DOJI_BOTTOM_REVERSAL",
         "DOUBLE_TOP", "DOUBLE_BOTTOM", "DOJI_TOP_REVERSAL", "HS_TOP",
@@ -70,8 +83,10 @@ DEFAULT_CONFIG: dict = {
     "MAX_ALMA_ATR_DISTANCE":        3.0,
     # --- Paper Trading & Shadow Regime Rules ---
     "ENABLE_COUNTER_TREND_CALL_GUARD":       True,
+    "ENABLE_COUNTER_TREND_PUT_GUARD":        True,
     "ENABLE_TREND_CONTINUATION_PUT":         True,
     "ENABLE_COUNTER_TREND_CALL_GUARD_PAPER": True,
+    "ENABLE_COUNTER_TREND_PUT_GUARD_PAPER":  True,
     "ENABLE_TREND_CONTINUATION_PUT_PAPER":   True,
     "ENABLE_SHADOW_LOGGING":                 True,
 }

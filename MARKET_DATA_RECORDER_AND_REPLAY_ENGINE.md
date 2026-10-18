@@ -1,9 +1,9 @@
 # DuckDB + Parquet Market Data Architecture & High-Parity Replay Engine
 
-> **Document Version:** 3.0  
-> **Status:** Phase 1, Layer 1 Clock Abstraction, and Phase 4 Fill Simulator Merged to `main`  
-> **Target Service:** `algo-execution-service`  
-> **Audience:** Core Engineering, Quantitative Researchers, System Operators  
+> **Document Version:** 4.0 (updated 2026-10-03)<br>
+> **Status:** Development / paper mode; session replay and diagnostic capture implemented in the working tree, awaiting complete-session fidelity validation<br>
+> **Target Service:** `algo-execution-service`
+> **Audience:** Core Engineering, Quantitative Researchers, System Operators
 
 ---
 
@@ -20,7 +20,7 @@ The `algo-execution-service` incorporates a complete **Zero-Latency Ingestion Si
 | **Phase 1: Market Data Capture** | Async sidecar capture, ZSTD Parquet compaction, and session auditing. | **DONE** (Merged) | Audited on 2026-09-28 (1.94M ticks): 0 dropped frames, 0 out-of-order ticks, 0 crossed books, 100% full 5-level depth. |
 | **Layer 1: Clock Abstraction** | `IClock`, `SystemClock`, `SimulationClock` in `app/utils/clock.py`. | **DONE** (Merged) | `tests/test_layer1_clock_parity.py` (10/10 PASS). Fixed live-trading wall-clock SL cooldown masking bug. |
 | **Phase 4: Fill Simulator** | `OrderBookFillSimulator`, 5-level VWAP sweep, latency queue, itemized fee engine. | **DONE** (Merged) | `tests/test_fill_simulator.py` (9/9 PASS). Replay validated on 2026-09-28 session (2 real trades, 4 fills). |
-| **Phase 2: Option Chain Snapshots** | Periodic option chain snapshot persistence for dynamic historical strike selection. | **NOT STARTED** | Strike maps currently statically pre-mapped in test harnesses during replay. |
+| **Phase 2: Session Manifest** | Effective config, timestamped chain snapshots, decision context and raw feed diagnostics. | **IMPLEMENTED; session validation pending** | Replay consumes dated chain/config snapshots; raw diagnostics preserve provider values without unit inference. |
 | **Phase 5: Multi-Day Batch Backtesting** | CLI extension for multi-day date ranges, automated metrics exports, and tear sheets. | **NOT STARTED** | Replay runner currently driven via individual session scripts. |
 
 ```
@@ -49,7 +49,7 @@ flowchart TD
     classDef store fill:#1a2b1f,stroke:#4DB33D,stroke-width:2px,color:#fff;
 
     WS[Upstox V3 Market Data Feed]:::ws -->|Binary Protobuf| SDK[Upstox WebSocket Client]:::ws
-    
+
     subgraph CriticalPath [Critical Live Trading Path (<100 µs)]
         SDK -->|Threadsafe Dispatch| TM[UserTrader / Analyzer Pipeline]:::live
         TM -->|Signals & Risk Gating| EXE[Order Execution Engine]:::live
@@ -58,7 +58,7 @@ flowchart TD
     subgraph AsyncRecorder [Decoupled Async Sidecar Recorder]
         SDK -.->|Non-Blocking Enqueue| Q[Async Memory Queue]:::mem
         Q --> FLUSHER[Background Flusher Task]:::mem
-        
+
         FLUSHER -->|Vectorized Append| DUCK_MEM[(DuckDB :memory:\nIn-Memory Table)]:::duck
         DUCK_MEM -->|Periodic COPY ... (ZSTD)| PARQUET[(Parquet Dataset\ndata/market_data/YYYY-MM-DD/)]:::store
         FLUSHER -->|Session Stop| META[session_metadata.json\nSHA256 + Audit Counts]:::store
@@ -75,7 +75,7 @@ flowchart TD
     classDef client fill:#282c34,stroke:#61dafb,stroke-width:2px,color:#fff;
 
     PARQUET[(ZSTD Parquet Files\n2026-09-28 Dataset)]:::store --> REPLAY[DuckDBParquetReplaySource]:::engine
-    
+
     subgraph EventClock [Layer 1: Unified Clock Abstraction]
         REPLAY -->|Tick Event recv_ts| CLOCK[SimulationClock.advance_to]:::engine
     end
@@ -159,7 +159,7 @@ Located in [`app/services/fill_simulator.py`](app/services/fill_simulator.py), `
 4. **Discrete-Event Latency Scheduling (100ms):**
    Orders placed at event time $T$ are queued for arrival at $T + 100\text{ms}$. In replay, when event time advances past $T + 100\text{ms}$, the order is evaluated against the **resting order book as of $T + 100\text{ms}$** before subsequent tick quotes are applied. In live trading, an asynchronous `asyncio.sleep(0.100)` timer triggers execution independently of incoming ticks.
 5. **Itemized Indian Derivatives Fee Engine (`IndianDerivativesFeeEngine`):**
-   Exact statutory costs computed per fill slice:
+   Configured simulator costs computed per fill slice (verify date-specific rates):
    - **Brokerage:** Flat ₹20.00 per executed order
    - **STT (Securities Transaction Tax):** 0.10% on option SELL premium turnover (0% on BUY)
    - **Exchange Transaction Charges (NSE):** 0.050% on turnover
@@ -170,20 +170,146 @@ Located in [`app/services/fill_simulator.py`](app/services/fill_simulator.py), `
 #### Validation Status (Real vs. Synthetic)
 > [!IMPORTANT]
 > **Validation Boundary:** `OrderBookFillSimulator` has been validated against **2 real trades (4 fills)** on the 2026-09-28 dataset. Both trades executed at Top-of-Book (Level 1) because available Level 1 quantity (60–90 qty) exceeded the order size (30 qty).
-> 
+>
 > The **multi-level depth sweep**, **market-impact exhaustion penalty**, and **passive queue decrementing** logic are verified via rigorous mathematical unit tests in [`tests/test_fill_simulator.py`](tests/test_fill_simulator.py), but have not yet been observed on real multi-level order executions. Validating against real market sessions producing multi-level fills remains the primary next verification target once such recordings become available.
 
 ---
 
-### 3.4 Unimplemented Components (NOT STARTED)
+### 3.4 Session manifest and raw diagnostics
 
-#### Phase 2: Option Chain Snapshot Persistence & Dynamic Strike Selection
-- **Status:** **NOT STARTED**
-- **Objective:** Periodically persist full option chain Greeks (Delta, IV, PCR, OI) into Parquet/DuckDB sidecars to allow historical delta-based strike selection (`select_strike(delta=0.65)`) during replay, replacing static strike map mocks.
+`app/services/session_manifest.py` writes an append-only
+`session_manifest_<user>_<session-id>.jsonl` alongside the dated recording.
+It captures session start/stop, effective configuration snapshots, chain refresh
+attempts/failures, successful chain snapshots and decision context. Replay applies
+config and chain snapshots as of event time. Refresh timestamps preserve stale
+PCR/OI context; replay must not substitute a newer snapshot for an earlier decision.
 
-#### Phase 5: Multi-Day Batch Backtesting CLI & Analytics
-- **Status:** **NOT STARTED**
-- **Objective:** Extend `scripts/manage_market_data.py` to support multi-day date range backtests (`--from-date`, `--to-date`), portfolio-level drawdown reporting, Sharpe/Sortino ratios, and automated tear-sheet generation.
+The `market_data_diagnostic` records added on 2026-10-03 retain raw Greeks, IV,
+market depth, cumulative volume (`vtt`), OI, candles and LTPC where supplied.
+Each record carries observation time and the raw provider `currentTs` timestamp.
+Missing values remain missing. Observation time does not establish when each
+Greek or depth field was refreshed. Units are marked `PROVIDER_RAW_UNVERIFIED`;
+normalization and per-field freshness validation still require recorded evidence.
+The payload is copied before queueing to prevent subsequent mutation.
+
+Capture uses the manifest's existing background writer thread. No database or
+network await was added to the market-data callback. These records are separate
+from Mongo trade/signal documents and do not change strategy decisions or risk
+limits. The manifest queue is currently unbounded; sustained writer throughput,
+disk usage and capture overhead still need measurement during a paper session.
+Raw diagnostics are audit evidence, not a new strategy or a normalized feature engine.
+
+### Warmup charge validation and local paper accounting (2026-10-03)
+
+After the initial option-chain load and before WebSocket startup, the trader sends
+one BUY and one SELL charge-estimate request to Upstox for a valid recorded option
+and one lot. The startup validation has a seven-second overall timeout and compares
+broker totals with the local dated schedule (ten-paise tolerance). This validates
+only the sampled order totals; it does not infer new rates from rounded amounts or
+prove every possible order has identical charges. When both responses explicitly
+return the same finite nonnegative brokerage amount, warmup may adopt that amount
+only if the complete BUY and SELL estimates then match within the tolerance. The
+manifest records the original estimate, adjusted estimate and broker adjustment.
+October 5 broker samples returned Rs.30 per order, rather than the Rs.20 local
+default; the adjustment belongs to that account/session, not all historical dates.
+
+Session status is `VALIDATED_ESTIMATE`, `LOCAL_ESTIMATE_BROKER_MISMATCH`, or
+`LOCAL_ESTIMATE_UNVALIDATED`. A missing contract or failed request retains nonzero
+local estimates. The manifest records a `fee_schedule_snapshot`, including rates,
+reference inputs, broker responses and validation status. Per-paper-execution
+`fee_estimate` records retain the itemized local breakdown and trade linkage.
+These are estimates, not actual broker charges; no historical Mongo records are
+rewritten. No charge endpoint is called during tick handling or order execution.
+
+Normal paper entries accumulate estimated BUY costs in the existing
+`pnl.brokerage_est` field. Partial exits accumulate gross booked P&L and SELL costs;
+final exits include that booked P&L and calculate `pnl.net_pnl = absolute -
+brokerage_est`. Despite its legacy name, `brokerage_est` holds all estimated charges,
+not brokerage alone. Unpriced exits keep unknown P&L and the existing risk block;
+missing prices never become zero-cost break-even exits. Core risk thresholds and
+existing paper gross-P&L risk accounting are unchanged. Real broker charge
+reconciliation is not implemented by this change.
+
+Replay applies captured fee schedules as of their timestamps before processing
+fills. Older manifests without fee snapshots use the existing dated local model,
+labelled unvalidated in the report. Replay makes no charge API requests. Brokerage
+is currently modeled per simulated fill slice; multi-fill orders still require
+order-level charge reconciliation to prevent duplicate flat brokerage.
+
+### 3.5 Running a session backtest
+
+Use the shared `UserTrader` decision logic through its public market-data callback.
+Replay supplies recorded inputs, a simulation clock and simulated execution services.
+
+```powershell
+python scripts/run_session_backtest.py --help
+python scripts/run_session_backtest.py --list-dates
+python scripts/run_session_backtest.py --interactive
+python scripts/run_session_backtest.py --date 2026-10-05 --start-time 09:30:00 --end-time 09:40:00 --speed 0 --lots 1
+```
+
+The date above is an example, not an assertion that a recording exists. A bare
+`python scripts/run_session_backtest.py` also enters interactive selection.
+`--speed 0` requests fastest processing; it does not guarantee a particular runtime.
+Progress output distinguishes preparation from event replay and shows counts,
+elapsed time, throughput and replay ETA where calculable.
+
+For dates with restarts, select a service run explicitly:
+
+```powershell
+python scripts/run_session_backtest.py --date 2026-10-05 --list-sessions
+python scripts/run_session_backtest.py --date 2026-10-05 --session-id RUN_ID --speed 0 --lots 1
+```
+
+Replace `RUN_ID` with the exact ID shown by the list command. Each run uses its own
+manifest and Parquet file. Pairing requires a unique recording start within five
+seconds of manifest startup, an explicit safe recording filename, matching row
+counts, and all recorded event timestamps inside the closed run interval.
+Ambiguous associations, mixed identities, overlaps, missing stop markers and
+windows crossing run boundaries are rejected as INCOMPLETE. Config, option-chain
+and fee snapshots come only from the selected manifest. Reports include run scope,
+run ID and the date’s manifest inventory; output filenames include the selected ID.
+Inventory reports elapsed gaps/overlaps between known stop/start boundaries;
+missing boundary markers keep the gap UNKNOWN rather than filling it in.
+Full-day continuous replay across restarts is not implemented: resetting/recovering
+strategy, risk and position state needs separate recorded evidence. A selected run
+report is not a faithful full-day comparison.
+
+October 5 restart audit: the first recording was preserved (1,115 rows / 1,058
+source events / zero reported drops), and the restarted run uses a new Parquet
+segment. The first manifest lacks a session_stop marker; it remains INCOMPLETE.
+The active run cannot pass completion preflight while it is still recording.
+
+Preflight requires a valid completed recording, a completed manifest with effective
+config and successful contract snapshots, and required contract coverage. Merely
+listing a Parquet date does not establish replay readiness. Missing or invalid
+inputs stop replay rather than silently substituting hard-coded mappings.
+Validate a short known-good window before running a full day.
+
+The report reads signals/trades from the isolated database used by the replay
+trader. It writes JSON under `scratch/backtest_reports/`, including signal outcomes
+and rejection reasons, contract coverage, dropped events, fill assumptions,
+trade linkage and gross/fees/net P&L. Simulated trade records carry structural
+`fill_source: "SIMULATED"`; these are not broker-confirmed fills.
+
+### 3.6 Fidelity boundaries and remaining work
+
+- Old Parquet files cannot reconstruct missing effective config or dated chain
+  history. October 1 lacks the required manifest and remains INCOMPLETE for a
+  faithful live comparison; no successful faithful replay is claimed for it.
+- Shared strategy code alone does not establish identical outcomes. Warmup,
+  configuration restoration, clock ordering and input freshness need parity checks.
+- Replay currently uses market entries while live may submit buffered limit orders.
+  This execution difference must be resolved or explicitly reported in comparisons.
+- Displayed depth cannot prove actual passive queue position. Depth-exhaustion
+  extrapolation is a model assumption, not recorded liquidity or a guaranteed fill.
+- Fee settings are simulator assumptions; validate rates for the replay date.
+  The fee examples below describe implementation values, not current legal rates.
+- Monday, 2026-10-05: capture a complete paper session, inspect field coverage,
+  timestamps/units and writer health, then validate a short known-good replay.
+- Multi-day batch analytics and new microstructure/Greek strategy features remain
+  future work. Existing strategy thresholds, risk limits and Mongo schemas remain
+  unchanged by diagnostic capture.
 
 ---
 
@@ -221,6 +347,25 @@ The recorder stores all ticks in strongly-typed PyArrow / DuckDB columnar tables
 ---
 
 ## 5. Verification Test Suite
+
+Latest service-run replay check on 2026-10-05: **135 passed, 1 failed, 8 warnings**
+(136 collected) with `python -m pytest tests/ -v --import-mode=importlib --tb=short`.
+All five restart-selection tests passed: selected recording/context isolation,
+one-event synthetic replay, measured restart gap, overlap rejection, missing stop,
+row-count mismatch and mixed-identity rejection (four parametrized rejection cases).
+The focused replay/CLI run passed 14 tests. All seven charge tests passed, including explicit Rs.30
+brokerage adoption, rejection of inconsistent BUY/SELL brokerage, and paper exit persistence with earlier
+partial profit, frozen schedule replay, warmup request count and broker failures.
+The failure is `test_05_sustained_ticks_during_outage_latency_profiling` in
+`tests/test_resilience_session.py`. This latency-threshold test has failed in a
+previous full run and passed in isolation; its cause remains unresolved. The
+full suite is not currently green. The isolated rerun after this change passed
+(1 test in 10.96 seconds); that does not erase the full-suite failure. The preceding implementation run collected
+123 tests and passed; the payload-copy test was subsequently run separately. The newly added
+manifest payload-copy/raw-value test was also verified in a focused run:
+**2 manifest tests passed**. These tests do not establish complete-session fidelity.
+The 23-test output below is historical component evidence, not the current total.
+
 
 The automated test suite validates the recorder, clock abstraction, and fill simulator:
 
@@ -293,3 +438,6 @@ algo-execution-service/
     ├── test_fill_simulator.py            # Phase 4 Fill Simulator & fee engine unit tests
     └── test_layer1_clock_parity.py       # Layer 1 Clock Abstraction parity suite
 ```
+
+### Opening-entry verification and warmup history
+Live warmup now records an indicator_warmup manifest event containing the actual historical candles loaded. Replay restores that snapshot at its recorded event time before evaluating later callbacks. Older sessions without this event report MISSING_LIVE_HISTORY_REPLAY_INCOMPLETE; an opening replay cannot establish live indicator parity for those sessions. The opening module uses five distinct completed same-date minutes, records a diagnostic reason, and reserves one opening entry per running trader session. Fractional order sizing rounds down to legal lots and rejects requests below one lot.

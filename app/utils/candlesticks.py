@@ -326,7 +326,7 @@ def check_volume_breakout(current: Dict[str, Any], recent_candles: List[Dict[str
     - Current Volume > Multiplier * SMA(Volume, 20)
     """
     if len(recent_candles) < 5:
-        return True  # Default to True if not enough data to filter
+        return False  # Insufficient evidence is not volume confirmation.
 
     vols = [float(c.get('volume', 0)) for c in recent_candles]
     avg_vol = sum(vols) / len(vols)
@@ -334,6 +334,6 @@ def check_volume_breakout(current: Dict[str, Any], recent_candles: List[Dict[str
     curr_vol = float(current.get('volume', 0))
 
     if curr_vol == 0 or avg_vol == 0:
-        return True  # Default to True for index data to bypass filter
+        return False  # Index feeds without volume cannot confirm a breakout.
 
     return curr_vol > multiplier * avg_vol

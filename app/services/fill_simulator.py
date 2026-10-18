@@ -10,15 +10,15 @@ Features:
    Adverse selection is captured as ticks between T and T+latency update the book before fill.
 3. Market / Aggressive Orders: Sequential depth sweep across 5 levels, Quantity-Weighted Average
    Price (VWAP) calculation, and configurable market impact penalty on depth exhaustion.
-4. Limit / Passive Orders: Queue position tracking using depth quantity ahead, queue decrement
-   on volume/trades, and fill on queue exhaustion or price cross-through.
+4. Limit / Passive Orders: Conservative fills only when opposing displayed depth crosses
+   the limit with sufficient quantity; unchanged quotes do not imply queue depletion.
 5. Itemized Real Indian Statutory & Broker Transaction Costs (Brokerage, STT, Exchange Txn,
    SEBI Turnover, Stamp Duty, GST).
 6. Partial fill representations and full execution audit logging.
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Dict, List, Any, Optional, Union
 import uuid
 import math
@@ -53,52 +53,69 @@ class FeeBreakdown:
 
 class IndianDerivativesFeeEngine:
     """
-    Computes exact statutory and broker transaction fees for NSE FO Option & Future trades.
-    Rates standard for Upstox / Indian Derivatives:
+    Estimates NSE equity-option fees using execution-date schedules.
+    Contract-note rounding and account concessions are not modeled.
     - Brokerage: Flat Rs. 20.00 per executed order
-    - STT (Securities Transaction Tax): 0.10% on Option SELL premium turnover; 0% on BUY turnover
-    - Exchange Transaction Charges (NSE): 0.050% on premium turnover
+    - STT: 0.15% on SELL premium from April 2026 (earlier dated rates below)
+    - Exchange plus IPFT: 0.03553% from March 2026
     - SEBI Turnover Fee: Rs. 10 per crore (0.0001% of turnover)
     - Stamp Duty: 0.003% (Rs. 300 per crore) on BUY turnover only
     - GST: 18% on (Brokerage + Exchange Charges + SEBI Fee)
     """
 
     @staticmethod
+    def schedule(trade_date: date) -> dict:
+        return {
+            "brokerage": 20.0,
+            "stt_rate": 0.0015 if trade_date >= date(2026, 4, 1) else (0.001 if trade_date >= date(2024, 10, 1) else 0.000625),
+            "exchange_rate": 0.0003553 if trade_date >= date(2026, 3, 1) else (0.0003553 if trade_date >= date(2024, 10, 1) else 0.0005),
+            "sebi_rate": 0.000001, "stamp_rate": 0.00003, "gst_rate": 0.18,
+        }
+
+    @staticmethod
     def calculate_fees(
         transaction_type: str,
         price: float,
         quantity: int,
-        instrument_type: str = "OPT"
+        instrument_type: str = "OPT",
+        trade_date: Optional[date] = None,
+        schedule: Optional[dict] = None,
     ) -> FeeBreakdown:
         if quantity <= 0 or price <= 0:
             return FeeBreakdown()
 
         txn_type = transaction_type.upper()
         turnover = float(price * quantity)
+        # Effective-date schedules: upstox.com/brokerage-charges and NSE/FATAX/73524.
+        # Estimates exclude contract-note rounding and account-specific concessions.
+        as_of = trade_date or datetime.now(IST).date()
+        rates = schedule or IndianDerivativesFeeEngine.schedule(as_of)
+        if instrument_type != "OPT":
+            raise ValueError("This fee schedule supports NSE equity options only")
 
         # 1. Brokerage: Flat Rs 20 per executed order
-        brokerage = 20.0
+        brokerage = rates['brokerage']
 
-        # 2. STT: 0.10% on option SELL turnover only; 0 on BUY
+        # 2. Dated STT on option SELL turnover only; 0 on BUY.
         if txn_type == "SELL":
-            stt = turnover * 0.0010
+            stt = turnover * rates['stt_rate']
         else:
             stt = 0.0
 
-        # 3. Exchange Transaction Charges: 0.050% of premium turnover
-        exchange_txn = turnover * 0.00050
+        # 3. Exchange and IPFT charges on premium turnover.
+        exchange_txn = turnover * rates['exchange_rate']
 
         # 4. SEBI Turnover Charges: Rs. 10 per crore (0.000001)
-        sebi = turnover * 0.000001
+        sebi = turnover * rates['sebi_rate']
 
         # 5. Stamp Duty: 0.003% on BUY turnover only; 0 on SELL
         if txn_type == "BUY":
-            stamp_duty = turnover * 0.00003
+            stamp_duty = turnover * rates['stamp_rate']
         else:
             stamp_duty = 0.0
 
         # 6. GST: 18% on (Brokerage + Exchange Charges + SEBI Fee)
-        gst = 0.18 * (brokerage + exchange_txn + sebi)
+        gst = rates['gst_rate'] * (brokerage + exchange_txn + sebi)
 
         total = brokerage + stt + exchange_txn + sebi + stamp_duty + gst
 
@@ -242,6 +259,7 @@ class OrderBookFillSimulator:
     High-Fidelity Depth-Aware Fill Simulator (Phase 4).
     Implements the exact method signatures of OrderExecutionService as a drop-in replacement.
     """
+    is_fill_simulator = True
 
     def __init__(
         self,
@@ -311,6 +329,20 @@ class OrderBookFillSimulator:
 
         # 3. Process active passive limit orders against updated book
         self._process_passive_orders(instrument_key=instrument_key, current_ts=ts_sec)
+
+    def update_ltp(
+        self,
+        instrument_key: str,
+        ltp: Optional[float] = None,
+        recv_ts: Optional[Union[int, float]] = None,
+    ) -> None:
+        """Refresh last trade price while preserving the last recorded depth snapshot."""
+        ts_sec = self._to_epoch_sec(recv_ts) if recv_ts is not None else self.clock.time()
+        self._process_in_flight_queue(current_ts=ts_sec)
+        book = self.get_or_create_book(instrument_key)
+        if ltp is not None and ltp > 0:
+            book.ltp = float(ltp)
+        book.last_update_ts = ts_sec
 
     def _to_epoch_sec(self, recv_ts: Union[int, float]) -> float:
         if recv_ts > 1e14:
@@ -449,11 +481,13 @@ class OrderBookFillSimulator:
     async def get_order_history(self, order_id: Optional[str] = None) -> Dict[str, Any]:
         """Fetch status and fill details for an order."""
         if order_id and order_id in self.orders:
-            return {"status": "success", "data": self.orders[order_id]}
+            return {"status": "success", "data": dict(self.orders[order_id])}
         return {"status": "success", "data": list(self.orders.values())}
 
     def _process_in_flight_queue(self, current_ts: float) -> List[FillResult]:
         """Process in-flight orders whose latency delay has elapsed."""
+        if not self.in_flight_orders:
+            return []
         ready_orders = []
         remaining_in_flight = []
 
@@ -508,15 +542,9 @@ class OrderBookFillSimulator:
         levels = book.asks if order.transaction_type == "BUY" else book.bids
         impact_penalty_applied = False
 
-        if not levels:
-            # Book has no depth quotes; fall back to LTP execution with 1-tick penalty
-            fallback_price = book.ltp if book.ltp > 0 else (order.price if order.price > 0 else 100.0)
-            penalty_pts = fallback_price * self.market_impact_penalty_pct
-            avg_price = fallback_price + penalty_pts if order.transaction_type == "BUY" else max(0.05, fallback_price - penalty_pts)
-            slices.append(FillSlice(price=avg_price, quantity=req_qty, level_idx=-1, is_penalty=True))
-            rem_qty = 0
-            impact_penalty_applied = True
-        else:
+        # Missing executable depth is not an observed fill. Keep the requested
+        # quantity unfilled instead of inventing a premium (previously even 100).
+        if levels:
             # Capture initial total depth before sweeping
             initial_total_depth = sum(l.quantity for l in levels)
 
@@ -539,7 +567,7 @@ class OrderBookFillSimulator:
                     level.quantity -= fill_from_level
 
             # If unfilled quantity remains after exhausting all 5 levels
-            if rem_qty > 0:
+            if rem_qty > 0 and max_limit_price is None and min_limit_price is None:
                 last_level_price = levels[-1].price
                 total_depth = max(1, initial_total_depth)
                 
@@ -571,7 +599,9 @@ class OrderBookFillSimulator:
             transaction_type=order.transaction_type,
             price=avg_fill_price,
             quantity=total_filled,
-            instrument_type="OPT"
+            instrument_type="OPT",
+            trade_date=self.clock.now().date(),
+            schedule=getattr(self, 'fee_schedule', None),
         )
 
         # Determine filled timestamp: exact arrival timestamp T + latency
@@ -610,7 +640,8 @@ class OrderBookFillSimulator:
                 "avg_price": avg_fill_price,
                 "filled_at": filled_iso,
                 "fees": fees.to_dict(),
-                "slippage_pts": slippage_pts
+                "slippage_pts": slippage_pts,
+                "latency_ms": self.latency_ms,
             })
 
         return fill_res
@@ -659,6 +690,8 @@ class OrderBookFillSimulator:
 
     def _process_passive_orders(self, instrument_key: str, current_ts: float) -> None:
         """Evaluate passive limit orders against updated market book / LTP."""
+        if not self.passive_orders:
+            return
         book = self.get_or_create_book(instrument_key)
         filled_order_ids = []
 
@@ -668,30 +701,30 @@ class OrderBookFillSimulator:
 
             fill_triggered = False
 
-            if p_ord.transaction_type == "BUY":
-                # Buy Limit: Filled if market trades through (LTP <= limit) or asks cross into limit
-                if (book.ltp > 0 and book.ltp <= p_ord.price) or (book.asks and book.asks[0].price <= p_ord.price):
-                    fill_triggered = True
-                elif p_ord.queue_ahead <= 0:
-                    fill_triggered = True
-                else:
-                    # Decrement queue ahead by depth churn
-                    p_ord.queue_ahead = max(0, p_ord.queue_ahead - 10)
-            else:
-                # Sell Limit: Filled if market trades through (LTP >= limit) or bids cross into limit
-                if (book.ltp > 0 and book.ltp >= p_ord.price) or (book.bids and book.bids[0].price >= p_ord.price):
-                    fill_triggered = True
-                elif p_ord.queue_ahead <= 0:
-                    fill_triggered = True
-                else:
-                    p_ord.queue_ahead = max(0, p_ord.queue_ahead - 10)
+            # Quote repetition and an unchanged last-trade price do not prove
+            # queue consumption. Conservatively require enough crossing quotes.
+            levels = book.asks if p_ord.transaction_type == "BUY" else book.bids
+            eligible = [level for level in levels if (
+                level.price <= p_ord.price if p_ord.transaction_type == "BUY"
+                else level.price >= p_ord.price
+            )]
+            fill_triggered = sum(level.quantity for level in eligible) >= p_ord.quantity
 
             if fill_triggered:
+                remaining = p_ord.quantity
+                for level in eligible:
+                    consumed = min(remaining, level.quantity)
+                    level.quantity -= consumed
+                    remaining -= consumed
+                    if remaining == 0:
+                        break
                 fees = IndianDerivativesFeeEngine.calculate_fees(
                     transaction_type=p_ord.transaction_type,
                     price=p_ord.price,
                     quantity=p_ord.quantity,
-                    instrument_type="OPT"
+                    instrument_type="OPT",
+                    trade_date=self.clock.now().date(),
+                    schedule=getattr(self, 'fee_schedule', None),
                 )
                 fill_res = FillResult(
                     order_id=p_ord.order_id,
@@ -707,7 +740,7 @@ class OrderBookFillSimulator:
                     execution_slices=[FillSlice(price=p_ord.price, quantity=p_ord.quantity, level_idx=0)],
                     fees=fees,
                     placed_at=p_ord.placed_at_iso,
-                    filled_at=self.clock.now().isoformat(),
+                    filled_at=datetime.fromtimestamp(current_ts, tz=timezone.utc).astimezone(IST).replace(tzinfo=None).isoformat(),
                     latency_ms=self.latency_ms
                 )
                 self.fill_audit_log.append(fill_res)

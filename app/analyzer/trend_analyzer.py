@@ -115,6 +115,7 @@ class TrendAnalyzer:
             self.logger.debug(f"Processing 1-min candle for {instrument_key} (C={candle['close']})")
         
         s = self._get_state(instrument_key)
+        s.last_evaluation = None
         
         # 1. Update Candle Store
         # Ensure timestamp uniqueness
@@ -138,16 +139,7 @@ class TrendAnalyzer:
         last_candle = candles[-1]
         timestamp = last_candle['timestamp']
         current_price = last_candle['close']
-        
-        # --- Filters ---
-        # 1. Duplicate Signal Check
-        if state.last_signal_time and state.last_signal_time == timestamp:
-            return {}
-            
-        # 2. Time Check
-        if not self._is_time_valid(timestamp):
-            return {}
-            
+
         # --- Multi-Timeframe Analysis (5min) ---
         df_5m = self.resample_to_5min(state.candles)
         tf5_trend = "NEUTRAL"
@@ -176,41 +168,46 @@ class TrendAnalyzer:
         df = compute_indicators(candles, Config.ATR_PERIOD)
         if df.empty:
             return {}
-            
+
         # VWAP (Intraday)
         vwap = self._calculate_vwap(state, last_candle)
-        
+
         # --- Current Values ---
         c = df.iloc[-1]
         p = df.iloc[-2] if len(df) > 1 else c
-        
+
         ema5, ema9, ema21, ema50 = c['ema5'], c['ema9'], c['ema21'], c['ema50']
         rsi, adx, atr = c['rsi'], c['adx'], c['atr']
         st_dir = c['st_dir']
         alma9 = c['alma9']
         zscore = c['zscore20']
-        
+
         stoch_k, stoch_d = c['stoch_k'], c['stoch_d']
         prev_stoch_k, prev_stoch_d = p['stoch_k'], p['stoch_d']
-        
+
         ema5_slope = ema5 - p['ema5']
         macdh_slope = c['macdh'] - p['macdh']
-        
+
         dow_bias, div_score = check_dow_theory_and_divergence(df)
         current_regime = self.detect_market_regime(df)
         self.logger.debug(f"Market Regime: {current_regime} (Enabled: {self.config.get('ENABLE_REGIME_ENGINE', False)})")
-        
+
         is_uptrend = dow_bias == "UPTREND" and current_price > vwap
         is_downtrend = dow_bias == "DOWNTREND" and current_price < vwap
-        
+
         impulse_long_allowed = ema5_slope > 0 and macdh_slope > 0
         impulse_short_allowed = ema5_slope < 0 and macdh_slope < 0
-        
+
         stoch_long_trigger = (prev_stoch_k <= prev_stoch_d) and (stoch_k > stoch_d) and (stoch_k < 20)
         stoch_short_trigger = (prev_stoch_k >= prev_stoch_d) and (stoch_k < stoch_d) and (stoch_k > 80)
 
-        # Cache indicators for snapshots
+        # Pattern Recognition
+        levels = [vwap, ema9, ema21]
+        patterns = identify_patterns(candles, key_levels=levels)
+
+        # Always cache fresh indicators for snapshots and auditing
         state.last_indicators = {
+            "timestamp": timestamp,
             "rsi": float(rsi) if not pd.isna(rsi) else 0.0,
             "adx": float(adx) if not pd.isna(adx) else 0.0,
             "atr": float(atr) if not pd.isna(atr) else 0.0,
@@ -221,12 +218,21 @@ class TrendAnalyzer:
             "st_dir": int(st_dir),
             "tf5_trend": tf5_trend,
             "tf15_trend": tf15_trend,
-            "regime": current_regime
+            "regime": current_regime,
+            "vol_ratio": float(patterns.get('vol_ratio', patterns.get('volume_ratio', 1.0))),
+            "dow_bias": dow_bias,
+            "vwap": float(vwap)
         }
 
-        # Pattern Recognition
-        levels = [vwap, ema9, ema21]
-        patterns = identify_patterns(candles, key_levels=levels)
+        # --- Signal Entry Filters ---
+        # 1. Duplicate Signal Check
+        if state.last_signal_time and state.last_signal_time == timestamp:
+            return {}
+
+        # 2. Time Check
+        opening_only = not self._is_time_valid(timestamp)
+        if opening_only and not (self.config.get("ENABLE_OPENING_RANGE_ENTRY", False) and time(9, 25) <= timestamp.time() <= time(10, 0)):
+            return {}
 
         is_momentum_bull = adx > 40 and current_price > vwap and patterns['strong_candle'] == "STRONG_BULL"
         is_momentum_bear = adx > 40 and current_price < vwap and patterns['strong_candle'] == "STRONG_BEAR"
@@ -312,6 +318,17 @@ class TrendAnalyzer:
                     if res.rejection_reason:
                         rejection_reason = res.rejection_reason
 
+        from app.analyzer.opening_range import opening_candidate
+        candidate, opening_reason = opening_candidate(ctx, self.config)
+        state.last_indicators["opening_entry_reason"] = opening_reason
+        if opening_only:
+            signal, setup, score, rejection_reason = "NEUTRAL", "", 0, opening_reason
+        if (signal == "NEUTRAL" or opening_only) and candidate:
+            signal, setup, score, rejection_reason = candidate, "OPENING_RANGE_BREAKOUT", 7, ""
+        if opening_only and not candidate:
+            state.last_rejection_reason = opening_reason
+            return {}
+
         # --- Rule 2: Trend-Continuation PUT Exception Candidate (Paper / Shadow Rule) ---
         enable_put_continuation = self.config.get("ENABLE_TREND_CONTINUATION_PUT", True) or self.config.get("ENABLE_TREND_CONTINUATION_PUT_PAPER", True)
         if signal == "NEUTRAL" and enable_put_continuation:
@@ -337,15 +354,20 @@ class TrendAnalyzer:
             "vwap": float(vwap)
         })
 
+        score_components = {}
         if signal != "NEUTRAL":
             oi_sentiment = self.analyze_oi_trends(state)
             score, signal, score_rejection_reason = calculate_score(
-                ctx, signal, setup, score, oi_sentiment, self.config, self.logger
+                ctx, signal, setup, score, oi_sentiment, self.config, self.logger,
+                audit=score_components,
             )
             if signal == "NEUTRAL":
                 rejection_reason = score_rejection_reason
 
         eval_dict = collect_candle_evaluation(ctx, signal, setup, score, rejection_reason, original_signal)
+        state.last_evaluation = dict(eval_dict, score_components=score_components or None,
+                                     history_candles=len(candles), ema9=float(ema9),
+                                     ema50=float(ema50))
         self.candle_evaluations.append(eval_dict)
 
         if signal == "NEUTRAL":
@@ -364,7 +386,15 @@ class TrendAnalyzer:
         if score < Config.MIN_SCORE:
             reason = f"Low Score {score}"
             self.logger.info(f"[ANALYSIS] {symbol}: IGNORED | {reason}")
-            return {"signal": "IGNORED", "reason": reason}
+            return {
+                "signal": "IGNORED",
+                "decision": "IGNORED",
+                "reason": reason,
+                "rejection_reason": reason,
+                "setup": setup,
+                "confidence": score,
+                "original_signal": original_signal,
+            }
 
         return build_signal(ctx, signal, setup, score, self.config, self.logger)
 

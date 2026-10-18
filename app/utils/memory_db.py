@@ -53,16 +53,17 @@ class _MemoryCollection:
             if (filter_id and item_id == filter_id) or all(item.get(k) == v for k, v in filter_doc.items() if not k.startswith("$")):
                 if "$set" in update_doc:
                     item.update(update_doc["$set"])
-                else:
+                elif not any(k.startswith('$') for k in update_doc):
                     item.update(update_doc)
                 matched = True
                 break
 
         if not matched and upsert:
             new_doc = dict(filter_doc)
+            new_doc.update(update_doc.get('$setOnInsert', {}))
             if "$set" in update_doc:
                 new_doc.update(update_doc["$set"])
-            else:
+            elif not any(k.startswith('$') for k in update_doc):
                 new_doc.update(update_doc)
             self.store.append(new_doc)
 

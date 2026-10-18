@@ -41,6 +41,12 @@ async def close_mongo_connection():
 async def get_database():
     """Get database instance"""
     global _database
+
+    # A unit test must never fall through from an expired mock/patch into the
+    # configured live database. Tests that deliberately exercise an external
+    # test database must opt in explicitly.
+    if os.getenv("PYTEST_CURRENT_TEST") and os.getenv("ALLOW_LIVE_DB_IN_TESTS") != "1":
+        raise RuntimeError("Live database access is disabled while pytest is running")
     
     if _database is None:
         await connect_to_mongo()

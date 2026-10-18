@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import asyncio
 import shutil
+import uuid
 from enum import Enum
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Callable, Awaitable
@@ -63,6 +64,8 @@ class DuckDBParquetRecorder:
         self._supervisor_task: Optional[asyncio.Task] = None
         self._is_running = False
         self._in_flight_count = 0
+        self._close_lock = asyncio.Lock()
+        self._finalize_at = self.config.get("RECORDER_FINALIZE_AT")
         
         # Session State & Paths
         self.session_date = datetime.now().strftime("%Y-%m-%d")
@@ -229,8 +232,20 @@ class DuckDBParquetRecorder:
             self.logger.info("DuckDB Parquet Recorder is DISABLED via config.")
             return
 
+        if self._is_running:
+            return
         try:
             os.makedirs(self.session_dir, exist_ok=True)
+            # Exclusive reservation also protects simultaneous recorder starts.
+            while True:
+                try:
+                    descriptor = os.open(self.parquet_file_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.close(descriptor)
+                    break
+                except FileExistsError:
+                    segment = uuid.uuid4().hex
+                    self.parquet_file_path = os.path.join(self.session_dir, f"session_data_{segment}.parquet")
+                    self.metadata_file_path = os.path.join(self.session_dir, f"session_metadata_{segment}.json")
             self._queue = asyncio.Queue(maxsize=self.buffer_size)
             self._is_running = True
             self.start_time_iso = datetime.now().isoformat()
@@ -259,6 +274,10 @@ class DuckDBParquetRecorder:
                 f"🟢 [DUCKDB_RECORDER] Started decoupled recording for session {self.session_date} -> {self.parquet_file_path}"
             )
         except Exception as e:
+            self._is_running = False
+            if self._parquet_writer is not None:
+                self._parquet_writer.close()
+                self._parquet_writer = None
             self.logger.exception("Failed to start DuckDB Parquet Recorder")
             self._set_state(RecordingState.RECORDING_INVALID, f"Startup failure: {e}")
 
@@ -310,7 +329,8 @@ class DuckDBParquetRecorder:
 
     async def _flusher_loop(self) -> None:
         """Background worker loop consuming from queue and appending incrementally to Parquet & Redis."""
-        self._in_flight_batch: List[Dict[str, Any]] = []
+        if not hasattr(self, "_in_flight_batch"):
+            self._in_flight_batch: List[Dict[str, Any]] = []
         last_flush_time = time.time()
 
         try:
@@ -344,8 +364,9 @@ class DuckDBParquetRecorder:
                             if self.recording_status == RecordingState.DEGRADED.value and self._queue.qsize() < self.buffer_size * 0.2:
                                 self._set_state(RecordingState.HEALTHY, "Queue drained cleanly")
                         else:
+                            self.events_dropped += len(batch_to_write)
                             self.write_failures += 1
-                            self._set_state(RecordingState.DEGRADED, "Batch write failed to complete")
+                            self._set_state(RecordingState.RECORDING_INVALID, "Batch write failed; data loss")
                             
                         last_flush_time = now
 
@@ -367,6 +388,10 @@ class DuckDBParquetRecorder:
                 await asyncio.sleep(1.0)
                 if not self._is_running:
                     break
+
+                if self.should_finalize(to_ist(datetime.now(timezone.utc))):
+                    await self.aclose()
+                    return
 
                 worker_dead = self._worker_task is None or self._worker_task.done()
                 has_active_ticks = (self.last_received_tick_timestamp is not None)
@@ -458,22 +483,62 @@ class DuckDBParquetRecorder:
         except Exception:
             return True
 
-    def stop(self) -> None:
-        """Gracefully stop recorder sidecar, close file writers, and write audit metadata."""
-        if not self._is_running:
-            return
+    def should_finalize(self, now) -> bool:
+        if not self._finalize_at:
+            return False
+        return (now.date().isoformat() > self.session_date or
+                (now.date().isoformat() == self.session_date and
+                 now.strftime('%H:%M') >= self._finalize_at))
 
+    async def aclose(self) -> None:
+        """Wait for the writer before draining and emitting the Parquet footer."""
+        async with self._close_lock:
+            if not self._is_running:
+                return
+            self._is_running = False
+            current = asyncio.current_task()
+            supervisor = self._supervisor_task
+            if supervisor and supervisor is not current and not supervisor.done():
+                supervisor.cancel()
+                await asyncio.gather(supervisor, return_exceptions=True)
+            # Worker finishes its current batch (Redis publication is bounded),
+            # then exits. Do not cancel between local write and accounting.
+            if self._worker_task and self._worker_task is not current:
+                await asyncio.gather(self._worker_task, return_exceptions=True)
+            self._finalize()
+
+    def stop(self):
+        """Compatibility: synchronous loops finish closing; async callers await aclose."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._worker_task.get_loop() if self._worker_task else None
+            if loop and not loop.is_closed():
+                return loop.run_until_complete(self.aclose())
+            if self._is_running:
+                self._is_running = False
+                self._finalize()
+            return None
+        return loop.create_task(self.aclose())
+
+    def _finalize(self) -> None:
+        """Gracefully stop recorder sidecar, close file writers, and write audit metadata."""
         self.logger.info("Stopping DuckDB Parquet Recorder...")
         self._is_running = False
         self.end_time_iso = datetime.now().isoformat()
 
         # Cancel supervisor task
-        if self._supervisor_task and not self._supervisor_task.done():
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if self._supervisor_task and not self._supervisor_task.done() and self._supervisor_task is not current:
             self._supervisor_task.cancel()
 
         # Drain and flush all remaining buffered queue items AND in-flight worker items cleanly before stopping
         batch = list(getattr(self, "_in_flight_batch", []))
         self._in_flight_batch = []
+        self._in_flight_count = 0
         while self._queue and not self._queue.empty():
             try:
                 record = self._queue.get_nowait()
@@ -498,11 +563,10 @@ class DuckDBParquetRecorder:
                         )
                     self._parquet_writer.write_table(arrow_table)
                     self.ticks_written += len(rows)
-                if self.is_valid_session and self.events_dropped == 0:
-                    self.events_written += len(batch)
-                else:
-                    self.events_dropped += len(batch)
+                self.events_written += len(batch)
             except Exception as e:
+                self.events_dropped += len(batch)
+                self._set_state(RecordingState.RECORDING_INVALID, "Shutdown drain failed")
                 self.logger.error(f"Error flushing remaining batch on stop: {e}")
 
         # Cancel worker task after drain
@@ -515,6 +579,7 @@ class DuckDBParquetRecorder:
                 self._parquet_writer.close()
                 self._parquet_writer = None
             except Exception as e:
+                self._set_state(RecordingState.RECORDING_INVALID, "Parquet footer close failed")
                 self.logger.error(f"Error closing ParquetWriter: {e}")
 
         # Write Session Metadata Audit File
@@ -584,7 +649,8 @@ class DuckDBParquetDataSource(IMarketDataSource):
         symbols: Optional[List[str]] = None,
         start_time_iso: Optional[str] = None,
         end_time_iso: Optional[str] = None,
-        batch_size: int = 10000
+        batch_size: int = 10000,
+        show_query_progress: bool = False,
     ):
         self.parquet_file_path = parquet_file_path
         self.date = date
@@ -594,6 +660,7 @@ class DuckDBParquetDataSource(IMarketDataSource):
         self.start_time_iso = start_time_iso
         self.end_time_iso = end_time_iso
         self.batch_size = batch_size
+        self.show_query_progress = show_query_progress
         
         self.callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None
         self._is_running = False
@@ -615,7 +682,9 @@ class DuckDBParquetDataSource(IMarketDataSource):
             # Check 1: data/market_data/YYYY-MM-DD/session_data.parquet
             p1 = os.path.join(self.parquet_root, self.date, "session_data.parquet")
             if os.path.exists(p1):
-                return [p1]
+                return sorted(os.path.join(self.parquet_root, self.date, f)
+                              for f in os.listdir(os.path.join(self.parquet_root, self.date))
+                              if f.endswith('.parquet'))
             
             # Check 2: data/market_data/parquet/date=YYYY-MM-DD/*.parquet
             p2 = os.path.join(self.parquet_root, "parquet", f"date={self.date}")
@@ -646,6 +715,10 @@ class DuckDBParquetDataSource(IMarketDataSource):
         start_time = time.time()
 
         conn = duckdb.connect(":memory:")
+        if self.show_query_progress:
+            # The global replay query sorts and deduplicates before it can yield
+            # its first batch. Let DuckDB show native query progress during that phase.
+            conn.execute("PRAGMA enable_print_progress_bar")
         file_list_str = "[" + ", ".join(f"'{f.replace(chr(92), '/')}'" for f in files) + "]"
 
         where_clauses = []
@@ -659,9 +732,18 @@ class DuckDBParquetDataSource(IMarketDataSource):
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         query_sql = f"""
-            SELECT recv_ts, recv_iso, raw_payload_json
-            FROM read_parquet({file_list_str}, union_by_name=true)
-            {where_sql};
+            SELECT seq_id, recv_ts, recv_iso, raw_payload_json
+            FROM read_parquet({file_list_str}, union_by_name=true, filename=true)
+            {where_sql}
+            -- A recorder frame can be written once per instrument while the
+            -- payloads differ. Prefer the index row when deduplicating so the
+            -- public replay callback receives the candle-bearing index feed.
+            QUALIFY row_number() OVER (
+                PARTITION BY filename, seq_id, recv_ts
+                ORDER BY CASE WHEN instrument_key LIKE 'NSE_INDEX|%' THEN 0 ELSE 1 END,
+                         instrument_key
+            ) = 1
+            ORDER BY recv_ts, seq_id;
         """
 
         cursor = conn.cursor()
@@ -695,10 +777,18 @@ class DuckDBParquetDataSource(IMarketDataSource):
                     self.processed_records_count += 1
 
                     try:
-                        raw_payload = json.loads(raw_json) if raw_json else {}
-                    except Exception:
-                        raw_payload = {}
+                        raw_payload = json.loads(raw_json) if raw_json else None
+                    except (TypeError, json.JSONDecodeError) as exc:
+                        raise ValueError(
+                            f"Invalid raw market event JSON at replay record {self.processed_records_count}"
+                        ) from exc
 
+                    if not isinstance(raw_payload, dict):
+                        raise ValueError(
+                            f"Recorded event payload must be a non-empty object at replay record "
+                            f"{self.processed_records_count}"
+                        )
+                    raw_payload["recv_ts"] = curr_recv_ts
                     await self.callback(raw_payload)
 
             elapsed = time.time() - start_time

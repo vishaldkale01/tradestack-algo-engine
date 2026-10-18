@@ -115,6 +115,7 @@ class DuckDBParquetReplaySource(IMarketDataSource):
         )
 
         prev_recv_ts: Optional[int] = None
+        previous_event = None
         last_reported_tick = 0
         last_metric_time = time.time()
 
@@ -138,6 +139,12 @@ class DuckDBParquetReplaySource(IMarketDataSource):
 
                     curr_recv_ts = recv_ts_list[i]
                     raw_json_str = raw_json_list[i]
+                    event = (curr_recv_ts, seq_id_list[i])
+                    if event == previous_event:
+                        continue  # One full frame is repeated for each instrument row.
+                    if previous_event is not None and event < previous_event:
+                        raise ValueError("Replay input is not chronological; use the sorted DuckDBParquetDataSource")
+                    previous_event = event
 
                     # Real-time / Accelerated Pacing
                     if self.speed_multiplier > 0 and prev_recv_ts is not None and curr_recv_ts is not None:

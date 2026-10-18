@@ -46,8 +46,15 @@ def calculate_vwap(state: MarketState, candle: Dict) -> float:
     typ = (candle['high'] + candle['low'] + candle['close']) / 3
     vol = candle['volume']
     
-    state.vwap['cum_pv'] += typ * vol
-    state.vwap['cum_vol'] += vol
+    # Feed candles are cumulative snapshots: replace each minute's contribution.
+    session = candle['timestamp'].date()
+    if state.vwap.get('session') != session:
+        state.vwap.update(session=session, contributions={}, cum_pv=0.0, cum_vol=0.0)
+    contributions = state.vwap.setdefault('contributions', {})
+    previous_pv, previous_vol = contributions.get(candle['timestamp'], (0.0, 0.0))
+    contributions[candle['timestamp']] = (typ * vol, vol)
+    state.vwap['cum_pv'] += typ * vol - previous_pv
+    state.vwap['cum_vol'] += vol - previous_vol
     
     if state.vwap['cum_vol'] == 0:
         return typ

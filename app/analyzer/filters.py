@@ -41,7 +41,9 @@ def apply_filters(
     Returns: Tuple of (new_signal, rejection_reason).
     """
     if signal == "NEUTRAL":
-        return signal, ctx.state.last_rejection_reason
+        # A neutral evaluation has no candidate to reject. Do not inherit the
+        # prior candle's outcome (which may be the SIGNAL_GENERATED sentinel).
+        return signal, "No Setup/Pattern"
 
     # Initialize baseline / shadow state
     ctx.state.baseline_signal = signal
@@ -120,7 +122,7 @@ def apply_filters(
     # --- Rule 1: Counter-Trend CALL Guard (Paper / Shadow Rule) ---
     enable_call_guard = config.get("ENABLE_COUNTER_TREND_CALL_GUARD", True) or config.get("ENABLE_COUNTER_TREND_CALL_GUARD_PAPER", True)
     enable_shadow = config.get("ENABLE_SHADOW_LOGGING", False)
-    if (enable_call_guard or enable_shadow) and signal == "BUY_CALL" and setup in reversal_setups_list and ctx.tf15_trend == "BEARISH" and ctx.adx >= 30:
+    if (enable_call_guard or enable_shadow) and signal == "BUY_CALL" and setup in reversal_setups_list and ctx.tf15_trend == "BEARISH":
         shadow_decision = {
             "original_signal": "BUY_CALL",
             "regime_decision": "REJECT" if enable_call_guard else "SHADOW_LOG",
@@ -134,9 +136,31 @@ def apply_filters(
         ctx.state.shadow_decision = shadow_decision
         if enable_call_guard:
             ctx.state.rule_applied = "RULE_1_CALL_GUARD"
-            logger.mandatory(f"[SHADOW GUARD] Counter-trend BUY_CALL rejected: HTF Bearish + ADX={ctx.adx:.1f} >= 30 | Setup: {setup}")
+            logger.mandatory(f"[SHADOW GUARD] Counter-trend BUY_CALL rejected: HTF Bearish | ADX={ctx.adx:.1f} | Setup: {setup}")
             ctx.state.paper_signal = "NEUTRAL"
             return "NEUTRAL", "REJECTED_BY_COUNTER_TREND_CALL_GUARD"
+
+    # Mirror the CALL protection for bearish reversal entries taken against a
+    # bullish higher-timeframe trend. ADX measures trend strength, not direction;
+    # a low ADX must not turn explicit HTF opposition into alignment.
+    enable_put_guard = config.get("ENABLE_COUNTER_TREND_PUT_GUARD", True) or config.get("ENABLE_COUNTER_TREND_PUT_GUARD_PAPER", True)
+    if (enable_put_guard or enable_shadow) and signal == "BUY_PUT" and setup in reversal_setups_list and ctx.tf15_trend == "BULLISH":
+        shadow_decision = {
+            "original_signal": "BUY_PUT",
+            "regime_decision": "REJECT" if enable_put_guard else "SHADOW_LOG",
+            "rule": "RULE_1_PUT_GUARD",
+            "reason": "COUNTER_TREND_PUT",
+            "adx": float(ctx.adx),
+            "zscore": float(ctx.zscore),
+            "tf15_trend": ctx.tf15_trend,
+            "setup": setup,
+        }
+        ctx.state.shadow_decision = shadow_decision
+        if enable_put_guard:
+            ctx.state.rule_applied = "RULE_1_PUT_GUARD"
+            logger.mandatory(f"[SHADOW GUARD] Counter-trend BUY_PUT rejected: HTF Bullish | ADX={ctx.adx:.1f} | Setup: {setup}")
+            ctx.state.paper_signal = "NEUTRAL"
+            return "NEUTRAL", "REJECTED_BY_COUNTER_TREND_PUT_GUARD"
 
     # --- Rule 2: Trend Continuation PUT Exception (Paper / Shadow Rule) ---
     enable_put_continuation = config.get("ENABLE_TREND_CONTINUATION_PUT", True) or config.get("ENABLE_TREND_CONTINUATION_PUT_PAPER", True)
@@ -196,14 +220,28 @@ def apply_filters(
     ema_aligned_bull = ctx.ema9 > ctx.ema21
     ema_aligned_bear = ctx.ema9 < ctx.ema21
     if enable_rsi_barrier:
-        if signal == "BUY_PUT" and ctx.rsi < 28.0 and not ema_aligned_bear and not z_sustained:
+        if signal == "BUY_PUT" and ctx.rsi < 28.0 and not z_sustained:
             rejection_reason = f"Oversold Barrier: RSI={ctx.rsi:.1f} < 28.0 (Severe mean-reversion bounce risk)"
             logger.mandatory(f"[RSI-BLOCK] BUY_PUT rejected: {rejection_reason}")
             return "NEUTRAL", rejection_reason
-        elif signal == "BUY_CALL" and ctx.rsi > 72.0 and not ema_aligned_bull and not z_sustained:
-            rejection_reason = f"Overbought Barrier: RSI={ctx.rsi:.1f} > 72.0 (Severe mean-reversion drop risk)"
-            logger.mandatory(f"[RSI-BLOCK] BUY_CALL rejected: {rejection_reason}")
-            return "NEUTRAL", rejection_reason
+        elif signal == "BUY_CALL" and ctx.rsi > 72.0 and not z_sustained:
+            opening_trend_exception = (
+                config.get("ENABLE_OPENING_TREND_RSI_EXCEPTION", False)
+                and ctx.timestamp.time() <= time(10, 0)
+                and ctx.rsi <= float(config.get("OPENING_TREND_RSI_MAX", 80.0))
+                and ctx.adx >= float(config.get("OPENING_TREND_MIN_ADX", 30.0))
+                and ctx.tf5_trend == "BULLISH"
+                and ctx.tf15_trend == "BULLISH"
+                and ema_aligned_bull
+            )
+            if opening_trend_exception:
+                logger.mandatory(
+                    f"[RSI-OPENING-TREND] BUY_CALL allowed: RSI={ctx.rsi:.1f}, ADX={ctx.adx:.1f}"
+                )
+            else:
+                rejection_reason = f"Overbought Barrier: RSI={ctx.rsi:.1f} > 72.0 (Severe mean-reversion drop risk)"
+                logger.mandatory(f"[RSI-BLOCK] BUY_CALL rejected: {rejection_reason}")
+                return "NEUTRAL", rejection_reason
 
     # 7.2 Minimum Volatility / Range Compression Filter
     min_5bar_range = float(config.get("MIN_5BAR_AVG_RANGE", 16.0))

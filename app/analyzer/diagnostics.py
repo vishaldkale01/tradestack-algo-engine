@@ -10,6 +10,7 @@ import pandas as pd
 from app.analyzer.strategies import SignalContext
 from app.analyzer.market_structure import get_pivots_with_indices
 from app.analyzer.config import Config, BASE_SCORES
+from app.analyzer.decision_outcome import normalize_decision_outcome
 
 def collect_candle_evaluation(
     ctx: SignalContext,
@@ -63,12 +64,11 @@ def collect_candle_evaluation(
         elif ctx.rsi <= rsi_os and ctx.current_price < ctx.vwap:
             eligible.append("DOJI_BOTTOM_REVERSAL")
 
-    # Finalize rejection details
+    # Finalize outcome details. Keep the decision separate from a genuine
+    # rejection reason so successful signals cannot be counted as rejections.
     final_rejection = rejection_reason
     if signal != "NEUTRAL" and score < Config.MIN_SCORE:
         final_rejection = f"Low Score {score} < {Config.MIN_SCORE}"
-    elif signal != "NEUTRAL":
-        final_rejection = "SIGNAL_GENERATED"
     
     # Ensure we default to "No Setup/Pattern" if neutral and no setup
     if signal == "NEUTRAL" and (not final_rejection or final_rejection == "No Setup/Pattern"):
@@ -76,6 +76,11 @@ def collect_candle_evaluation(
             final_rejection = "Filtered by Trend/Structure/Score"
         else:
             final_rejection = "No Setup/Pattern"
+
+    decision, final_rejection = normalize_decision_outcome(
+        final_rejection,
+        signal_generated=signal != "NEUTRAL" and score >= Config.MIN_SCORE,
+    )
 
     ema_alignment = "NONE"
     if ctx.ema9 > ctx.ema21 > ctx.ema50:
@@ -140,6 +145,7 @@ def collect_candle_evaluation(
         "score_before_filters": cand_base_score,
         "score_after_filters": score if signal != "NEUTRAL" else 0,
         "score_threshold": Config.MIN_SCORE,
+        "decision": decision,
         "rejection_reason": final_rejection,
         "signal": signal,
         "baseline_signal": getattr(ctx.state, 'baseline_signal', signal),

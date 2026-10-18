@@ -285,7 +285,8 @@ class MarketDataService:
                     "oi": opt['market_data'].get('oi', 0),
                     "type": opt_type, 
                     "strike": strike,
-                    "delta": opt['option_greeks'].get('delta')
+                    **{field: opt['option_greeks'].get(field)
+                       for field in ('delta', 'theta', 'gamma', 'vega', 'iv', 'rho', 'pop')}
                 }
 
         # Priority 1: Smart Selected Strikes

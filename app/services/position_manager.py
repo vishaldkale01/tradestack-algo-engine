@@ -1,3 +1,5 @@
+from app.services.exit_quotes import resolve_exit_quote
+from app.services.persistence_safety import write_trade
 """
 app/services/position_manager.py
 ----------------------------------
@@ -158,7 +160,7 @@ class PositionManager:
         lots = base_lots * size_multiplier
 
         raw_qty = lots * self.lot_size
-        full_lots = max(1, math.ceil(raw_qty / self.lot_size))
+        full_lots = math.floor(lots) if math.isfinite(lots) and lots > 0 else 0
         qty = int(full_lots * self.lot_size)
 
         rounding_applied = qty != int(raw_qty)
@@ -218,15 +220,15 @@ class PositionManager:
         )
         print(f"order response {order_resp}")
 
-        if order_resp.get("status") == "error":
-            print(f"[ERROR] Order Execution Failed: {order_resp.get('message')}")
+        order_id = order_resp.get("data", {}).get("order_id") if isinstance(order_resp, dict) else None
+        if not order_id or order_resp.get("status") != "success":
+            print(f"[ERROR] Entry order was not accepted: {order_resp}")
             return None, None
-
-        order_id = order_resp.get("data", {}).get("order_id")
         self.logger.mandatory(
             f"EXECUTION_LTP: {instrument_key} @ {option_ltp if option_ltp > 0 else 'MARKET'}"
         )
 
+        now_ts = self.clock.now() if self.clock else datetime.now()
         trade_type = TradeType.CALL if "CALL" in signal['signal'] else TradeType.PUT
         v_trade = VirtualTrade(
             user_id=self.user_id,
@@ -235,11 +237,13 @@ class PositionManager:
             trade_type=trade_type,
             quantity=qty,
             mode="PAPER" if self.config.get("PAPER_TRADING", True) else "LIVE",
-            status=TradeStatus.SUBMITTED,
+            status=TradeStatus.OPEN if self.config.get("PAPER_TRADING", True) else TradeStatus.SUBMITTED,
+            created_at=now_ts,
+            updated_at=now_ts,
             entry=TradeEntry(
                 price=option_ltp if option_ltp > 0 else limit_price,
                 order_id=order_id,
-                time=signal.get('timestamp'),
+                time=signal.get('timestamp') or now_ts,
                 signal_id=signal.get('signal_id'),
                 index_price=signal['entry_price'],
             ),
@@ -260,10 +264,29 @@ class PositionManager:
 
         # Persist initial trade record
         db = await get_database()
-        await db.trades.insert_one(v_trade.model_dump())
+        await write_trade(db.trades, v_trade.id, v_trade.model_dump())
 
         print(f"[OK] Trade Initialized (Order {order_id})")
         return active_trade, order_id
+
+    # ------------------------------------------------------------------
+    # Trailing Stop & Partial Exit
+    # ------------------------------------------------------------------
+
+    async def update_trailing_sl(
+        self, active_trade: ActiveTradeContext, new_sl: float
+    ) -> None:
+        """Persist trailing stop-loss update to MongoDB and update trade timestamps."""
+        active_trade.trade.risk_params.trailing_sl = float(new_sl)
+        active_trade.trade.updated_at = self.clock.now() if self.clock else datetime.now()
+        db = await get_database()
+        await db.trades.update_one(
+            {"id": active_trade.trade.id},
+            {"$set": {
+                "risk_params.trailing_sl": float(new_sl),
+                "updated_at": active_trade.trade.updated_at,
+            }},
+        )
 
     # ------------------------------------------------------------------
     # Exit
@@ -271,62 +294,10 @@ class PositionManager:
 
     async def fetch_exit_ltp(
         self, active_trade: ActiveTradeContext, strike_metadata: Dict
-    ) -> Tuple[float, str, float]:
-        """
-        Retrieve exit option price using a waterfall of sources:
-          Priority 1: Live REST API
-          Priority 2: Cached WebSocket LTP
-          Priority 3: Entry price (zero PnL as last resort)
-
-        Returns:
-            (exit_option_price, ltp_source, ltp_age_seconds)
-        """
-        exit_option_price = 0.0
-        ltp_source = "LIVE_LTP"
-        ltp_age_seconds = 0.0
-
-        try:
-            exit_option_price = await self.market_data_service.get_market_status(
-                active_trade.trade.symbol
-            )
-            if exit_option_price > 0:
-                self.logger.info(
-                    f"[EXIT] Live LTP fetched for {active_trade.trade.symbol}: {exit_option_price}"
-                )
-        except Exception as ltp_ex:
-            self.logger.warning(f"[EXIT] Live LTP fetch failed: {ltp_ex}. Falling back to cache.")
-
-        if exit_option_price == 0:
-            for label, meta in strike_metadata.items():
-                if meta.get('instrument_key') == active_trade.trade.symbol:
-                    exit_option_price = meta.get('ltp', 0)
-                    last_update = meta.get('last_update_time')
-                    if exit_option_price > 0:
-                        ltp_source = "CACHED_LTP"
-                        ltp_age_seconds = (
-                            (self.clock.now() - last_update).total_seconds() if last_update else 999.0
-                        )
-                        self.logger.warning(
-                            f"[EXIT] Using cached LTP for {active_trade.trade.symbol}: "
-                            f"{exit_option_price} (Age: {ltp_age_seconds:.2f}s)"
-                        )
-                        if ltp_age_seconds > 2.0:
-                            self.logger.warning(
-                                f"[EXIT] ⚠️ STALE PRICE WARNING: Cached LTP age ({ltp_age_seconds:.2f}s) "
-                                f"is greater than 2 seconds!"
-                            )
-                    break
-
-        if exit_option_price == 0 or exit_option_price > 10000:
-            self.logger.warning(
-                f"[EXIT] Could not get valid option LTP for {active_trade.trade.symbol}. "
-                f"Using entry price — PnL will be 0."
-            )
-            exit_option_price = active_trade.entry_price
-            ltp_source = "ENTRY_FALLBACK"
-            ltp_age_seconds = 999.0
-
-        return exit_option_price, ltp_source, ltp_age_seconds
+    ) -> Tuple[Optional[float], str, Optional[float]]:
+        """Return a fresh quote after bounded retries, or an explicitly unknown price."""
+        return await resolve_exit_quote(self.market_data_service, active_trade.trade.symbol,
+                                        strike_metadata, self.clock)
 
     async def execute_full_exit(
         self,
@@ -334,12 +305,12 @@ class PositionManager:
         strike_metadata: Dict,
         reason: str,
         ltp: float,
-    ) -> float:
+    ) -> Optional[float]:
         """
         Execute a market exit order, compute PnL, update the trade record in DB.
 
         Returns:
-            PnL amount (float).
+            Quoted PnL, or None when pricing requires reconciliation.
         """
         exit_resp = await self.execution_service.place_order(
             instrument_key=active_trade.trade.symbol,
@@ -354,36 +325,26 @@ class PositionManager:
         )
 
         entry = active_trade.entry_price
-        pnl_amt = float((exit_option_price - entry) * active_trade.trade.quantity)
+        pnl_amt = ((exit_option_price - entry) * active_trade.trade.quantity if exit_option_price is not None else None)
 
-        # Sanity check: SL exit must not show profit
-        trade_type = active_trade.trade.trade_type
-        trade_type_name = trade_type.name if hasattr(trade_type, "name") else str(trade_type)
-        if reason == "STOP_LOSS" and pnl_amt > 0:
-            self.logger.warning(
-                f"[EXIT] ⚠️ Sanity check FAILED: STOP_LOSS exit on {trade_type_name} shows PROFIT "
-                f"(entry={entry}, exit={exit_option_price}, pnl={pnl_amt:.2f}). "
-                f"Exit price is likely stale. Forcing PnL to use entry price (0 loss recorded)."
-            )
-            exit_option_price = entry
-            pnl_amt = 0.0
+        now_ts = self.clock.now() if self.clock else datetime.now()
 
         # Persist trade record
         active_trade.trade.status = TradeStatus.CLOSED
-        active_trade.trade.exit.time = self.clock.now()
-        active_trade.trade.exit.price = float(exit_option_price)
+        active_trade.trade.exit.time = now_ts
+        active_trade.trade.updated_at = now_ts
+        active_trade.trade.exit.price = exit_option_price
         active_trade.trade.exit.order_id = exit_resp.get("data", {}).get("order_id")
         active_trade.trade.exit.reason = reason
         active_trade.trade.exit.ltp_source = ltp_source
-        active_trade.trade.exit.ltp_age_seconds = float(ltp_age_seconds)
-        active_trade.trade.pnl.absolute = float(pnl_amt)
+        active_trade.trade.exit.ltp_age_seconds = ltp_age_seconds
+        active_trade.trade.pnl.absolute = pnl_amt
+        if pnl_amt is None:
+            active_trade.trade.pnl.net_pnl = None
+            active_trade.trade.pnl.percentage = None
 
         db = await get_database()
-        await db.trades.update_one(
-            {"id": active_trade.trade.id},
-            {"$set": active_trade.trade.model_dump()},
-            upsert=True,
-        )
+        await write_trade(db.trades, active_trade.trade.id, active_trade.trade.model_dump())
 
         self.logger.mandatory(
             f"EXIT Trade CLOSED ({reason}) PnL: {pnl_amt} | "
@@ -413,6 +374,15 @@ class PositionManager:
                 tag="PARTIAL_EXIT",
             )
             active_trade.trade.quantity -= partial_qty
+            active_trade.trade.updated_at = self.clock.now() if self.clock else datetime.now()
+            db = await get_database()
+            await db.trades.update_one(
+                {"id": active_trade.trade.id},
+                {"$set": {
+                    "quantity": active_trade.trade.quantity,
+                    "updated_at": active_trade.trade.updated_at,
+                }},
+            )
             self.logger.info(
                 f"Partial Exit placed. Remaining quantity: {active_trade.trade.quantity}"
             )

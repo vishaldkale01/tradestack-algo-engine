@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Tuple, Optional
 from app.services.redis_manager import redis_manager
 from app.utils.clock import IClock, system_clock
@@ -29,6 +29,8 @@ class RiskEngine:
         self.clock = clock or system_clock
         self.in_memory = in_memory
         self._local_stats = {"trades": 0, "pnl": 0.0, "locked": False}
+        self._local_lock_until = None
+        self._unpriced_blocked = False
         
         # Redis Keys
         today_str = self.clock.now().strftime("%Y-%m-%d")
@@ -36,6 +38,7 @@ class RiskEngine:
         self.KEY_TRADES = f"{self.KEY_PREFIX}:trades"
         self.KEY_PNL = f"{self.KEY_PREFIX}:pnl"
         self.KEY_LOCKED = f"{self.KEY_PREFIX}:locked"
+        self.KEY_UNPRICED = f"{self.KEY_PREFIX}:unpriced_exit_block"
 
     async def _ensure_connection(self):
         if self.in_memory:
@@ -46,18 +49,26 @@ class RiskEngine:
     async def get_stats(self) -> dict:
         """Fetch current risk stats from Redis or local in-memory store"""
         if self.in_memory:
-            return dict(self._local_stats)
+            if self._local_lock_until and self.clock.now() >= self._local_lock_until:
+                self._local_stats["locked"] = False
+                self._local_lock_until = None
+            return {**self._local_stats, "locked": self._local_stats["locked"] or self._unpriced_blocked}
 
         await self._ensure_connection()
         
         trades = await redis_manager.redis.get(self.KEY_TRADES) or 0
         pnl = await redis_manager.redis.get(self.KEY_PNL) or 0.0
         locked = await redis_manager.redis.get(self.KEY_LOCKED) or "0"
+        unpriced_block = await redis_manager.redis.get(self.KEY_UNPRICED)
         
+        local_locked = bool(self._local_lock_until and self.clock.now() < self._local_lock_until)
+        if not local_locked:
+            self._local_stats["locked"] = False
+            self._local_lock_until = None
         return {
             "trades": int(trades),
             "pnl": float(pnl),
-            "locked": locked == "1"
+            "locked": locked == "1" or local_locked or self._unpriced_blocked or unpriced_block == "1"
         }
 
     async def can_trade(self) -> Tuple[bool, str]:
@@ -123,14 +134,34 @@ class RiskEngine:
         if new_pnl <= -max_daily_loss:
             await self.lock_trading(f"Capital Drawdown Limit Hit: {new_pnl}")
 
+    async def block_unpriced_entries(self, reason="Exit price unavailable; reconcile before resuming"):
+        """Block entries for the affected trading session until reconciliation."""
+        self._unpriced_blocked = True
+        if not self.in_memory:
+            await self._ensure_connection()
+            await redis_manager.redis.set(self.KEY_UNPRICED, "1")
+        await self.lock_trading(reason)
+
+    async def record_unpriced_trade(self):
+        """Count the exit once, leave P&L unknown, and persist the entry block."""
+        await self.block_unpriced_entries()
+        if self.in_memory:
+            self._local_stats['trades'] += 1
+        else:
+            await redis_manager.redis.incr(self.KEY_TRADES)
+            await redis_manager.redis.expire(self.KEY_TRADES, 86400)
+
     async def lock_trading(self, reason: str = ""):
         """Force enable Kill Switch"""
+        self._local_stats["locked"] = True
+        self._local_lock_until = self.clock.now() + timedelta(hours=24)
         if self.in_memory:
             self._local_stats["locked"] = True
             print(f"[ALERT] TRADING LOCKED (IN-MEMORY) for {self.user_id}: {reason}")
             return
 
         await self._ensure_connection()
+        await redis_manager.redis.set(self.KEY_LOCKED + ":reason", reason, ex=86400)
         await redis_manager.redis.set(self.KEY_LOCKED, "1")
         await redis_manager.redis.expire(self.KEY_LOCKED, 86400) # 24 hours
         print(f"[ALERT] TRADING LOCKED for {self.user_id}: {reason}")
@@ -139,7 +170,11 @@ class RiskEngine:
         """Manual reset (for testing/admin)"""
         if self.in_memory:
             self._local_stats = {"trades": 0, "pnl": 0.0, "locked": False}
+            self._local_lock_until = None
             return
 
         await self._ensure_connection()
-        await redis_manager.redis.delete(self.KEY_TRADES, self.KEY_PNL, self.KEY_LOCKED)
+        await redis_manager.redis.delete(self.KEY_TRADES, self.KEY_PNL, self.KEY_LOCKED, self.KEY_LOCKED + ":reason")
+        self._local_stats["locked"] = False
+        self._local_lock_until = None
+        # Never clear unresolved-exit blocks from a generic daily risk reset.

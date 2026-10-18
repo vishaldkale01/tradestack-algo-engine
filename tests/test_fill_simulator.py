@@ -203,29 +203,29 @@ class TestOrderBookFillSimulator(unittest.TestCase):
         Buy: Qty=60, Price=Rs. 250.0 -> Turnover = Rs. 15,000.0
           Brokerage: Rs. 20.0
           STT: 0.0 (Buy side 0)
-          Exchange Txn (0.050%): 15,000 * 0.00050 = 7.50
+          Exchange Txn (September 2026, 0.03553%): 15,000 * 0.0003553 = 5.3295
           SEBI (0.0001%): 15,000 * 0.000001 = 0.015
           Stamp Duty (0.003%): 15,000 * 0.00003 = 0.45
-          GST (18% on Brokerage+Exchange+SEBI): 0.18 * 27.515 = 4.9527
-          Total Fees: 20 + 0 + 7.50 + 0.015 + 0.45 + 4.9527 = 32.9177
+          GST (18% on Brokerage+Exchange+SEBI): 0.18 * 25.3445 = 4.56201
+          Total Fees: 20 + 0 + 5.3295 + 0.015 + 0.45 + 4.56201 = 30.35651
         """
-        fees_buy = IndianDerivativesFeeEngine.calculate_fees("BUY", price=250.0, quantity=60, instrument_type="OPT")
+        fees_buy = IndianDerivativesFeeEngine.calculate_fees("BUY", price=250.0, quantity=60, instrument_type="OPT", trade_date=datetime(2026, 9, 28).date())
         self.assertEqual(fees_buy.brokerage, 20.0)
         self.assertEqual(fees_buy.stt, 0.0)
-        self.assertAlmostEqual(fees_buy.exchange_txn_charge, 7.50, places=4)
+        self.assertAlmostEqual(fees_buy.exchange_txn_charge, 5.3295, places=4)
         self.assertAlmostEqual(fees_buy.sebi_turnover, 0.015, places=4)
         self.assertAlmostEqual(fees_buy.stamp_duty, 0.45, places=4)
-        self.assertAlmostEqual(fees_buy.gst, 4.9527, places=4)
-        self.assertAlmostEqual(fees_buy.total_fees, 32.9177, places=4)
+        self.assertAlmostEqual(fees_buy.gst, 4.56201, places=4)
+        self.assertAlmostEqual(fees_buy.total_fees, 30.35651, places=4)
 
         # Sell: Qty=60, Price=Rs. 250.0 -> Turnover = Rs. 15,000.0
-        # STT on sell side = 15,000 * 0.0010 = 15.0
+        # STT on sell side = 15,000 * 0.0015 = 22.5
         # Stamp Duty on sell side = 0.0
-        fees_sell = IndianDerivativesFeeEngine.calculate_fees("SELL", price=250.0, quantity=60, instrument_type="OPT")
+        fees_sell = IndianDerivativesFeeEngine.calculate_fees("SELL", price=250.0, quantity=60, instrument_type="OPT", trade_date=datetime(2026, 9, 28).date())
         self.assertEqual(fees_sell.brokerage, 20.0)
-        self.assertEqual(fees_sell.stt, 15.0)
+        self.assertEqual(fees_sell.stt, 22.5)
         self.assertEqual(fees_sell.stamp_duty, 0.0)
-        self.assertAlmostEqual(fees_sell.total_fees, 32.9177 - 0.45 + 15.0, places=4)
+        self.assertAlmostEqual(fees_sell.total_fees, 30.35651 - 0.45 + 22.5, places=4)
 
     def test_05_limit_order_queue_position_and_cross_through(self):
         """

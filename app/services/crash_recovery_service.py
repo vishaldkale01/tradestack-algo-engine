@@ -1,3 +1,4 @@
+from app.services.persistence_safety import recoverable_trade
 """
 app/services/crash_recovery_service.py
 ---------------------------------------
@@ -37,21 +38,7 @@ class CrashRecoveryService:
         try:
             db = await get_database()
             today_start = datetime.combine(datetime.today(), datetime.min.time())
-            open_trade_data = await db.trades.find_one(
-                {
-                    "user_id": self.user_id,
-                    "status": {
-                        "$nin": [
-                            TradeStatus.CLOSED,
-                            TradeStatus.REJECTED,
-                            TradeStatus.CANCELLED,
-                            TradeStatus.ERROR,
-                        ]
-                    },
-                    "created_at": {"$gte": today_start},
-                },
-                sort=[("created_at", -1)],
-            )
+            open_trade_data = await recoverable_trade(db.trades, self.user_id, today_start)
 
             if not open_trade_data:
                 return None

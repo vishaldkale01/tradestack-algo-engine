@@ -441,6 +441,17 @@ class ReversalFormationStrategy(BaseStrategy):
                 return SignalResult(signal="BUY_CALL", setup="HS_BOTTOM", score=5)
             elif ctx.patterns.get('is_double_bottom'):
                 if ctx.current_price >= ctx.vwap or ctx.dow_bias != "DOWNTREND":
+                    if not (ctx.current_price >= ctx.vwap and ctx.ema9 >= ctx.ema21):
+                        return SignalResult(
+                            signal="NEUTRAL",
+                            setup="DOUBLE_BOTTOM",
+                            score=0,
+                            rejection_reason=(
+                                "DOUBLE_BOTTOM awaiting bullish confirmation: "
+                                f"price={ctx.current_price:.1f}, VWAP={ctx.vwap:.1f}, "
+                                f"EMA9={ctx.ema9:.1f}, EMA21={ctx.ema21:.1f}"
+                            ),
+                        )
                     return SignalResult(signal="BUY_CALL", setup="DOUBLE_BOTTOM", score=5)
                 else:
                     return SignalResult(signal="NEUTRAL", setup="DOUBLE_BOTTOM", score=0,

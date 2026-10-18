@@ -61,5 +61,8 @@ TRENDING_DEBUG_REPORT.md
 phase12b_comparison.md
 vwap_bounce_bucket_analysis.csv
 
-# Scratch study results
-scratch/*.json
+# Scratch, replay diagnostics, outbox journals, and temporary study results
+scratch/
+
+# Generated replay/validation payloads. Keep curated Markdown findings.
+reports/**/*.json

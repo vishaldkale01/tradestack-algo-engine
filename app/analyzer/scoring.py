@@ -22,12 +22,16 @@ def calculate_score(
     base_score: int,
     oi_sentiment: str,
     config: Dict[str, Any],
-    logger: Any
+    logger: Any,
+    audit: Dict[str, Any] = None,
 ) -> Tuple[int, str, str]:
     """
     Evaluates and updates the strategy score based on various filters and conditions.
     Returns: Tuple of (final_score, new_signal, rejection_reason).
     """
+    if audit is not None:
+        audit.clear()
+        audit["base"] = base_score
     if signal == "NEUTRAL":
         return 0, signal, ctx.state.last_rejection_reason
 
@@ -39,6 +43,9 @@ def calculate_score(
         score += ctx.div_score
         logger.debug(f"🐛 MACD Divergence detected: score adjustment {ctx.div_score}")
 
+    if audit is not None:
+        audit["divergence"] = score - base_score
+    before_regime = score
     # 2. Regime Engine Modifier Application
     enable_regime = config.get("ENABLE_REGIME_ENGINE", False)
     if enable_regime:
@@ -47,6 +54,9 @@ def calculate_score(
             score += modifier
             logger.info(f"[REGIME SCORE] Setup '{setup}' modified by {modifier:+d} in {ctx.current_regime} regime. New score: {score}")
 
+    if audit is not None:
+        audit["regime"] = score - before_regime
+    before_vwap = score
     # 3. VWAP_BOUNCE Soft Score Penalty
     vwap_score_penalty = config.get("VWAP_BOUNCE_SCORE_PENALTY", {})
     if vwap_score_penalty and setup == "VWAP_BOUNCE":
@@ -55,6 +65,8 @@ def calculate_score(
             score += penalty
             logger.info(f"[VWAP PENALTY] Setup 'VWAP_BOUNCE' soft penalty {penalty:+d} in {ctx.current_regime} regime. New score: {score}")
 
+    if audit is not None:
+        audit["vwap_penalty"] = score - before_vwap
     # 4. Trend Score Filter
     enable_trend_score = config.get("ENABLE_TREND_SCORE", False)
     if enable_trend_score and setup in {
@@ -114,8 +126,12 @@ def calculate_score(
         logger.info(f"[TREND SCORE] Calculated score: {trend_score}/10 (Required: 7) | Setup: {setup} | EMA: {ctx.ema9 > ctx.ema21 > ctx.ema50 if signal == 'BUY_CALL' else ctx.ema9 < ctx.ema21 < ctx.ema50} | VWAP: {ctx.current_price > ctx.vwap if signal == 'BUY_CALL' else ctx.current_price < ctx.vwap} | MS: {market_structure_confirmed} | ADX: {ctx.adx:.1f} | Vol: {vol_ratio:.2f}")
         
         if trend_score < 7:
+            if audit is not None:
+                audit["trend_gate"] = -score
+                audit["final"] = 0
             return 0, "NEUTRAL", f"Trend Score Block: Score {trend_score} < 7"
 
+    before_oi = score
     # 5. PCR and OI Sentiment alignment modifiers
     if ctx.state.pcr > 1.2 and signal == "BUY_CALL":
         score += 2
@@ -131,6 +147,9 @@ def calculate_score(
     if oi_sentiment == "BULLISH" and signal == "BUY_PUT":
         score -= 2
 
+    if audit is not None:
+        audit["pcr_oi"] = score - before_oi
+    before_rsi = score
     # 6. NCFM RSI Zone Shift Filter
     if ctx.tf5_trend == "BULLISH":
         rsi_support_low, rsi_support_high = 35, 45
@@ -190,12 +209,18 @@ def calculate_score(
         if ctx.rsi < 50 and signal == "BUY_PUT":
             score += 1
 
+    if audit is not None:
+        audit["rsi"] = score - before_rsi
+    before_volume = score
     # 7. Volume Support Filter
     if ctx.patterns.get('has_volume_support'):
         score += 1
     else:
         score -= 1  # Penalize if low volume
 
+    if audit is not None:
+        audit["volume"] = score - before_volume
+    before_surge = score
     # 8. OI Surge Bonus
     if ctx.state.last_oi_surge:
         time_since_surge = (ctx.timestamp - ctx.state.last_oi_surge['time']).total_seconds()
@@ -203,6 +228,9 @@ def calculate_score(
             score += 2
             logger.info(f"[BONUS] OI Surge detected ({ctx.state.last_oi_surge['pct']:.1%}) → +2")
 
+    if audit is not None:
+        audit["oi_surge"] = score - before_surge
+    before_z = score
     # 9. Moderate Z-Score Soft Penalties
     recent_z = ctx.df['zscore20'].dropna().tail(5).values
     z_sustained = (len(recent_z) >= 3) and (np.sum(np.abs(recent_z) > 2.0) >= 3)
@@ -232,8 +260,14 @@ def calculate_score(
         score -= penalty
         logger.mandatory(f"Z-Score {ctx.zscore:.2f} low for BUY_PUT. Penalty: {penalty} (sustained={z_sustained})")
 
+    if audit is not None:
+        audit["zscore"] = score - before_z
+    before_candle = score
     # 10. Strong Candle Bonus
     if is_strong_candle(ctx.last_candle):
         score += 1
 
+    if audit is not None:
+        audit["strong_candle"] = score - before_candle
+        audit["final"] = score
     return score, signal, rejection_reason

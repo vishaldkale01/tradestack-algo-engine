@@ -55,6 +55,8 @@ class ActiveTradeContext:
                     reason = "TARGET_TRAIL_HIT"
                 elif self.trailing_active and self.current_sl != self.index_entry_price:
                     reason = "TRAILING_STOP_LOSS"
+                elif self.is_partial_booked and self.current_sl > self.index_entry_price:
+                    reason = "PROFIT_LOCK"
                 elif self.be_moved:
                     reason = "BREAK_EVEN"
                 else:
@@ -66,6 +68,8 @@ class ActiveTradeContext:
                     reason = "TARGET_TRAIL_HIT"
                 elif self.trailing_active and self.current_sl != self.index_entry_price:
                     reason = "TRAILING_STOP_LOSS"
+                elif self.is_partial_booked and self.current_sl < self.index_entry_price:
+                    reason = "PROFIT_LOCK"
                 elif self.be_moved:
                     reason = "BREAK_EVEN"
                 else:
@@ -81,7 +85,20 @@ class ActiveTradeContext:
         if mfe > self.highest_mfe:
             self.highest_mfe = mfe
         
-        # 1. Partial Exit & Single-Lot Profit Lock Milestone (At 1.2 ATR)
+        # 1. Break-even protection (At 1.0 ATR)
+        if not self.be_moved and mfe >= self.atr:
+            self.be_moved = True
+            if self.trade.trade_type == TradeType.CALL:
+                be_sl = max(self.current_sl, self.index_entry_price)
+            else:
+                be_sl = min(self.current_sl, self.index_entry_price)
+
+            if be_sl != self.current_sl:
+                self.current_sl = be_sl
+                actions["update_sl"] = self.current_sl
+                actions["log"] = f"Moved SL to Break-Even {self.current_sl:.2f} (1.0 ATR Reached)"
+
+        # 2. Partial Exit & Single-Lot Profit Lock Milestone (At 1.2 ATR)
         if not self.is_partial_booked and mfe >= (1.2 * self.atr):
             self.is_partial_booked = True
             actions["partial_exit"] = 0.5  # 50% for multi-lot positions
@@ -99,18 +116,6 @@ class ActiveTradeContext:
                     self.current_sl = lock_sl
                     actions["update_sl"] = self.current_sl
                     actions["log"] = f"Virtual Profit Lock Activated (+1.2 ATR MFE) -> SL moved to profit zone {self.current_sl:.2f} (+0.3 ATR)"
-
-        # 2. Break-Even Logic (At 1.5 ATR)
-        if not self.be_moved and mfe >= (1.5 * self.atr):
-            self.be_moved = True
-            if self.trade.trade_type == TradeType.CALL:
-                be_sl = max(self.current_sl, self.index_entry_price + (0.3 * self.atr))
-            else:
-                be_sl = min(self.current_sl, self.index_entry_price - (0.3 * self.atr))
-            if be_sl != self.current_sl:
-                self.current_sl = be_sl
-                actions["update_sl"] = self.current_sl
-                actions["log"] = f"Moved SL to Break-Even / Profit Lock Floor {self.current_sl:.2f} (1.5 ATR Reached)"
 
         # 3. Trailing Stop (Starts at 1.5 ATR for strict momentum)
         if mfe >= (1.5 * self.atr):

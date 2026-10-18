@@ -2,7 +2,8 @@ import asyncio
 import os
 import json
 import redis.asyncio as redis
-from fastapi import FastAPI, HTTPException
+from typing import Literal, Optional
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
@@ -24,11 +25,15 @@ class StartTradingRequest(BaseModel):
     user_id: str
     access_token: str
     capital: float = 100000
-    trade_mode: str = "VIRTUAL"
+    trade_mode: Literal["PAPER", "VIRTUAL"] = "VIRTUAL"
     DEBUG_MODE: bool = False
     USE_AI_VALIDATION: bool = False
     ENABLE_MARKET_DATA_RECORDER: bool = True
     RECORDER_OUTPUT_PATH: str = "data/market_data"
+
+class StopTradingRequest(BaseModel):
+    user_id: Optional[str] = None
+    access_token: Optional[str] = None
 
 # --- HTTP Endpoints ---
 
@@ -71,20 +76,30 @@ async def start_trading(data: StartTradingRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/stop-trading")
-async def stop_trading(user_id: str):
+async def stop_trading(
+    data: Optional[StopTradingRequest] = None,
+    user_id: Optional[str] = Query(None)
+):
     """
-    Sends STOP_TRADING command via Redis (Unified Endpoint)
+    Sends STOP_TRADING command via Redis (Unified Endpoint).
+    Accepts user_id from either JSON request body or query parameter.
     """
+    target_user_id = (data.user_id if data and data.user_id else None) or user_id
+    if not target_user_id:
+        raise HTTPException(
+            status_code=422,
+            detail="user_id is required either in request body or query parameter"
+        )
     try:
         r = redis.from_url(REDIS_URL, decode_responses=True)
         command = {
             "action": "STOP_TRADING",
-            "user_id": user_id,
+            "user_id": target_user_id,
             "data": {}
         }
         await r.publish("trading:commands", json.dumps(command))
         await r.close()
-        return {"status": "success", "message": f"Stop command sent for {user_id}"}
+        return {"status": "success", "message": f"Stop command sent for {target_user_id}"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
