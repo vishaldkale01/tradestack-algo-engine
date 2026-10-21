@@ -342,6 +342,30 @@ class MarketDataService:
                 print(f"[ERROR] Exception fetching market status: {e}")
         return 0.0
 
+    async def fetch_quote_ohlc_v3(self, instrument_key: str, interval: str = "1d") -> Optional[Dict]:
+        """Read-only current OHLC quote from Upstox V3."""
+        if not self.access_token or not instrument_key:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                response = await client.get(
+                    "https://api.upstox.com/v3/market-quote/ohlc",
+                    params={"instrument_key": instrument_key, "interval": interval},
+                    headers=self.headers,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                data = payload.get("data") or {}
+                row = data.get(instrument_key) if isinstance(data, dict) else None
+                if row is None and isinstance(data, dict):
+                    normalized = instrument_key.replace("%7C", "|")
+                    row = data.get(normalized)
+                if row is None and isinstance(data, dict):
+                    row = next(iter(data.values()), None)
+                return row if isinstance(row, dict) else None
+        except (httpx.HTTPError, ValueError, StopAsyncIteration):
+            return None
+
     async def fetch_historical_data(self, instrument_key: str, interval: str = "1minute", days: int = 5) -> List[Dict]:
         """Fetch historical candles to warm up indicators."""
         actual_key = self.discovered_keys.get(instrument_key, instrument_key)
