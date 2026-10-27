@@ -16,10 +16,11 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from app.database import get_database
-from app.analyzer.decision_outcome import normalize_decision_outcome
 from app.services.market_data_service import MarketDataService
 from app.utils.logger import CustomLogger
 from app.utils.clock import IClock, system_clock
+from app.utils.mongo_time import parse_mongo_datetime
+from app.utils.snapshot_state import snapshot_decision, as_ist_naive
 
 
 class OptionChainManager:
@@ -161,16 +162,8 @@ class OptionChainManager:
             ind_ts = indicators_data.get("timestamp")
             if ind_ts:
                 try:
-                    if isinstance(ind_ts, str):
-                        ind_dt = datetime.fromisoformat(ind_ts)
-                    elif isinstance(ind_ts, (int, float)):
-                        ind_dt = datetime.fromtimestamp(ind_ts / 1000 if ind_ts > 1e11 else ind_ts)
-                    else:
-                        ind_dt = ind_ts
-                    if hasattr(ind_dt, "tzinfo") and ind_dt.tzinfo:
-                        ind_dt = ind_dt.replace(tzinfo=None)
-                    if hasattr(now_dt, "tzinfo") and now_dt.tzinfo:
-                        now_dt = now_dt.replace(tzinfo=None)
+                    ind_dt = as_ist_naive(ind_ts)
+                    now_dt = as_ist_naive(now_dt)
                     ind_age_seconds = max((now_dt - ind_dt).total_seconds(), 0.0)
                 except Exception:
                     ind_age_seconds = 0.0
@@ -179,18 +172,19 @@ class OptionChainManager:
 
             indicators_data["indicators_age_seconds"] = ind_age_seconds
             indicators_data["indicators_stale"] = ind_age_seconds > 180.0
+            if isinstance(indicators_data.get("timestamp"), datetime):
+                indicators_data["timestamp"] = parse_mongo_datetime(indicators_data["timestamp"])
 
-            decision, rejection_reason = normalize_decision_outcome(state.last_rejection_reason)
+            decision_fields = snapshot_decision(state, indicators_data["indicators_stale"])
             snapshot = {
                 "user_id": self.user_id,
-                "timestamp": self.clock.now(),
+                "timestamp": parse_mongo_datetime(self.clock.now()),
                 "symbol": symbol_index,
                 "pcr": float(pcr),
                 "spot_price": float(market_status),
                 "cpr": state.cpr if state.cpr.get('pivot', 0) > 0 else None,
                 "indicators": indicators_data,
-                "decision": decision,
-                "rejection_reason": rejection_reason,
+                **decision_fields,
             }
             await db.snapshots.insert_one(snapshot)
 

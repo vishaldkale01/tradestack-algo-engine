@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, date
+from datetime import datetime, date, timezone, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,7 +17,11 @@ def test_audit_deduplicates_and_bounds_session():
         result = await unclosed_logical_trades(collection, 'U', date(2026, 10, 1))
         assert result == [{'id': 'real'}]
         query = collection.find.call_args.args[0]
-        assert query['created_at'] == {'$gte': datetime(2026, 10, 1), '$lt': datetime(2026, 10, 2)}
+        ist = timezone(timedelta(hours=5, minutes=30))
+        assert query['created_at'] == {
+            '$gte': datetime(2026, 10, 1, tzinfo=ist).astimezone(timezone.utc),
+            '$lt': datetime(2026, 10, 2, tzinfo=ist).astimezone(timezone.utc),
+        }
         assert query['status']['$nin'] == ['CLOSED', 'REJECTED', 'CANCELLED', 'ERROR']
     asyncio.run(run())
 

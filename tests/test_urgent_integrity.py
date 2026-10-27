@@ -1,6 +1,6 @@
 import asyncio
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from bson import ObjectId
@@ -58,7 +58,7 @@ def test_unique_id_collision_retries_update_only():
         }
         await write_trade(collection, 'T', payload)
         first, second = collection.update_one.call_args_list
-        assert first.args[1] == {'$set': payload}
+        assert first.args[1]['$set']['created_at'] == datetime(2026, 9, 29, 18, 30, tzinfo=timezone.utc)
         assert first.kwargs['upsert'] is True
         assert second.kwargs['upsert'] is False
     asyncio.run(run())

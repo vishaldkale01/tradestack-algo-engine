@@ -178,7 +178,7 @@ class TestControlledResilienceSession:
             assert update_arg["$set"]["exit"]["price"] == 275.0
             assert update_arg["$set"]["exit"]["reason"] == "STOP_LOSS"
             assert pytest.approx(update_arg["$set"]["pnl"]["absolute"], 0.01) == -1186.5
-            assert update_arg["$set"]["updated_at"] == t4
+            assert update_arg["$set"]["updated_at"] == datetime(2026, 9, 29, 4, 34, tzinfo=timezone.utc)
 
             # Watchdog confirms healthy outbox
             watchdog_recovered = await trader.check_watchdog(now=t5)

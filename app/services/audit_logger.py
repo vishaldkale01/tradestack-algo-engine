@@ -5,6 +5,7 @@ import json
 import asyncio
 from bson import ObjectId
 from app.database import get_database
+from app.utils.mongo_time import parse_mongo_datetime
 
 
 class AuditLogger:
@@ -45,7 +46,7 @@ class AuditLogger:
         try:
             db = await self.database_provider()
             for oid, saved in list(pending.items()):
-                doc = dict(saved, timestamp=datetime.fromisoformat(saved['timestamp']))
+                doc = dict(saved, timestamp=parse_mongo_datetime(saved['timestamp']))
                 await asyncio.wait_for(db.audit_logs.update_one(
                     {'_id': ObjectId(oid)}, {'$setOnInsert': doc}, upsert=True), .5)
                 del pending[oid]
