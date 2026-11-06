@@ -14,13 +14,8 @@ class MarketDataService:
         if self.access_token.startswith("Bearer "):
             self.access_token = self.access_token.replace("Bearer ", "").strip()
         
-        # Security-conscious debug logging
-        if self.access_token:
-            prefix = self.access_token[:5]
-            suffix = self.access_token[-5:]
-            print(f"[DEBUG] MarketDataService initialized with token: len={len(self.access_token)}, preview={prefix}...{suffix}")
-        else:
-            print("[ERROR] MarketDataService: Token is EMPTY!")
+        if not self.access_token:
+            print("[ERROR] MarketDataService: Token is empty")
 
         self.headers = {
             "Accept": "application/json",

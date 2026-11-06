@@ -12,7 +12,7 @@ class RedisManager:
     async def connect(self):
         """Connect to Redis"""
         self.redis = redis.from_url(self.redis_url, decode_responses=True)
-        print(f"[OK] Connected to Redis at {self.redis_url}")
+        print("[OK] Redis client initialized")
 
     async def disconnect(self):
         """Disconnect from Redis"""
@@ -41,9 +41,9 @@ class RedisManager:
                     data = json.loads(message["data"])
                     await callback(data)
                 except json.JSONDecodeError:
-                    print(f"[ERROR] Failed to decode message: {message['data']}")
+                    print("[ERROR] Failed to decode Redis message")
                 except Exception as e:
-                    print(f"[ERROR] Error processing message: {e}")
+                    print("[ERROR] Error processing Redis message")
 
 # Global instance
 redis_manager = RedisManager()

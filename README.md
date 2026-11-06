@@ -160,59 +160,10 @@ An optional **Gemini 1.5 Flash** integration serves as a "Senior Trader" verific
 
 ---
 
-## 9. Operational Guide (Getting Started)
+## 9. Setup and verification
 
-### 9.1 Prerequisites
-1. **Environment**: Python 3.12+
-2. **Databases**:
-   - **Redis**: Running on `localhost:6379`.
-   - **MongoDB**: Running on `localhost:27017`.
-3. **Dependencies**:
-   ```bash
-   pip install fastapi uvicorn redis motor httpx pandas pandas_ta numpy pydantic python-dotenv google-genai
-   ```
+Follow [SETUP.md](SETUP.md) for Python 3.12 installation, matching MongoDB/Redis configuration,
+gateway authentication, paper-session startup, tests, and troubleshooting.
+Use the pinned dependencies in `requirements.txt`; do not install an abbreviated package list.
 
-### 9.2 Configuration (`.env`)
-Create a `.env` file in the root directory:
-```env
-REDIS_URL=redis://localhost:6379
-MONGO_URI=mongodb://localhost:27017
-MONGO_DB=algo_trading
-UPSTOX_ACCESS_TOKEN=your_token_here
-UPSTOX_API_KEY=your_key_here
-UPSTOX_API_SECRET=your_secret_here
-GEMINI_API_KEY=your_gemini_key_here  # Optional
-```
-
-### 9.3 Starting the Service
-Start the FastAPI server:
-```bash
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-```
-
-### 9.4 Launching a Trading Session
-Send a `POST` request to `/start-trading`:
-```bash
-curl -X POST "http://localhost:8000/start-trading" \
-     -H "Content-Type: application/json" \
-     -d '{
-       "user_id": "trader_01",
-       "access_token": "YOUR_UPSTOX_ACCESS_TOKEN",
-       "capital": 100000,
-       "trade_mode": "VIRTUAL",
-       "DEBUG_MODE": false,
-       "USE_AI_VALIDATION": false
-     }'
-```
-*(Setting `trade_mode: "VIRTUAL"` runs in simulated paper trading mode. The public API currently rejects `"LIVE"`; do not use live orders.)*
-
-To stop the session:
-```bash
-curl -X POST "http://localhost:8000/stop-trading?user_id=trader_01"
-```
-
-### 9.5 Troubleshooting
-- **Windows Unicode / Encoding**: Log messages use ASCII-safe strings to prevent Windows cp1252 charmap errors.
-- **Warmup Indicators**: If indicators appear uninitialized, verify connectivity to Upstox REST API during the 10-day historical data fetch.
-- **Detailed Architecture Reference**: Refer to [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md) for full component specifications, feature flag matrices, and data schemas.
-- **Roadmap & Multi-Service Specs**: Refer to [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md) for Node.js gateway and frontend architecture plans.
+Before making a public copy, follow [PUBLIC_RELEASE.md](PUBLIC_RELEASE.md).
