@@ -11,6 +11,7 @@ from app.services.trade_lifecycle_manager import ActiveTradeContext
 from app.services.trading_manager import UserTrader
 from app.services.option_chain_manager import OptionChainManager
 from app.utils.clock import SimulationClock, SystemClock
+from app.utils.timezone import to_ist
 
 
 def _generate_candles(count: int, start_price: float = 50000.0, start_time: datetime = None) -> list:
@@ -122,7 +123,7 @@ class TestIndicatorFreshness:
                                             "high": new_c["high"],
                                             "low": new_c["low"],
                                             "close": new_c["close"],
-                                            "ts": str(int(next_ts.timestamp() * 1000))
+                                            "ts": str(int(to_ist(next_ts).timestamp() * 1000))
                                         }]
                                     }
                                 }

@@ -83,7 +83,7 @@ class UpstoxWebSocket:
         self.logger = CustomLogger("WS", debug_enabled=self.config.get("DEBUG_MODE", False))
 
         if self.access_token:
-             print(f"[DEBUG] UpstoxWebSocket initialized for {user_id}. Token len={len(self.access_token)}")
+             print(f"[DEBUG] UpstoxWebSocket initialized for {user_id}")
         else:
              print(f"[ERROR] UpstoxWebSocket: Token for {user_id} is EMPTY!")
 

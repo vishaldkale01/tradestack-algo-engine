@@ -26,8 +26,8 @@ async def connect_to_mongo():
         print(f"[OK] Connected to MongoDB: {database_name}")
         
     except Exception as e:
-        print(f"[ERROR] Failed to connect to MongoDB: {e}")
-        raise
+        print("[ERROR] Failed to connect to MongoDB")
+        raise RuntimeError("MongoDB connection failed; check local configuration") from None
 
 
 async def close_mongo_connection():
