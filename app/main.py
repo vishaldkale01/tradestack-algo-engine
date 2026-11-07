@@ -3,7 +3,8 @@ import os
 import json
 import redis.asyncio as redis
 from typing import Any, Literal, Optional
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
+from app.security import require_gateway, validate_api_token
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -16,7 +17,8 @@ from app.analyzer.config import Config, DEFAULT_CONFIG
 load_dotenv()
 
 # Initialize FastAPI
-app = FastAPI(title="Algo Execution Service", description="Unified Trading & Control Service")
+app = FastAPI(title="Algo Execution Service", description="Unified Trading & Control Service",
+              dependencies=[Depends(require_gateway)], docs_url=None, redoc_url=None, openapi_url=None)
 
 # Redis Config (shared with redis_manager)
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
@@ -62,6 +64,10 @@ class StopTradingRequest(BaseModel):
     access_token: Optional[str] = None
 
 # --- HTTP Endpoints ---
+@app.get("/health")
+async def health():
+    return {"status": "ok", "paper_only": True}
+
 
 @app.post("/start-trading")
 async def start_trading(data: StartTradingRequest):
@@ -120,7 +126,7 @@ async def start_trading(data: StartTradingRequest):
         await r.close()
         return {"status": "success", "message": f"Start command sent for {data.user_id}"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=503, detail="Unable to send trading command")
 
 
 @app.get("/control-panel/config")
@@ -241,12 +247,13 @@ async def stop_trading(
         await r.close()
         return {"status": "success", "message": f"Stop command sent for {target_user_id}"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=503, detail="Unable to send trading command")
 
 # --- Lifecycle Management ---
 
 @app.on_event("startup")
 async def startup_event():
+    validate_api_token()
     print("🚀 Starting Algo Execution Service Components...")
     
     # 1. Connect to MongoDB
@@ -275,7 +282,7 @@ async def shutdown_event():
 if __name__ == "__main__":
     import uvicorn
     # Local execution (Render uses 'uvicorn app.main:app')
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)
 
 # --- OLD NON-HTTP ENTRY POINT (KEEP FOR REFERENCE) ---
 # async def main():
@@ -320,4 +327,3 @@ if __name__ == "__main__":
 #         asyncio.run(main())
 #     except KeyboardInterrupt:
 #         pass
-
