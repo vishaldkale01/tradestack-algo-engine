@@ -155,7 +155,7 @@ def mongo():
     from dotenv import dotenv_values
     from pymongo import MongoClient
     candidates=[('local-default','mongodb://localhost:27017')]
-    env_paths=[ROOT/'.env',ROOT.parent/'.env']
+    env_paths=[ROOT/'.env']
     for path in env_paths:
         if path.exists():
             for key,value in dotenv_values(path).items():

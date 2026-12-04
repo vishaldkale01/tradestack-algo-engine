@@ -1,7 +1,7 @@
 # ⚡ DuckDB & Parquet Market Data Recorder & Replay Engine
 
-> **Service**: `algo-execution-service`  
-> **Status**: Production Ready  
+> **Service**: `tradestack-algo-engine`  
+> **Status**: Research / Paper Mode (replay fidelity validation ongoing)  
 > **Topic**: Zero-Latency Ingestion, Redis Streaming, DuckDB SIMD In-Memory Buffering, Parquet Storage & >35k Ticks/Sec Replay Engine
 
 ---
@@ -12,7 +12,7 @@ High-frequency algorithmic trading requires absolute **data fidelity** and **exe
 1. **Zero-Latency Ingestion**: A decoupled sidecar memory tap on Upstox WebSocket feeds (<1 microsecond latency impact).
 2. **Dual-Sink Streaming & Storage**: Real-time broadcast to Redis Streams (`stream:market_data:YYYY-MM-DD`) and vectorized in-memory DuckDB SIMD buffering.
 3. **ZSTD-Compressed Parquet Datasets**: Periodic atomic flushes to columnar Parquet files (`session_data.parquet`), achieving a 60% compression ratio over JSONL.
-4. **Ultra-Fast Replay Engine (>35,000+ Ticks/Sec)**: 50x faster backtesting with 100% byte-for-byte live execution parity.
+4. **Deterministic Replay Engine**: Accelerated event-time replay using shared `IClock` and recorded WebSocket payloads (benchmark throughput depends on hardware and session density).
 5. **Vectorized Dynamic Resampling**: On-the-fly OHLCV candle generation (`1s` to `1d`) and VWAP computation directly in DuckDB SQL in microseconds.
 
 ---
@@ -116,4 +116,4 @@ python tests/test_duckdb_parquet_recorder.py
 - **Test 1:** Zero Data Loss Persistence Check
 - **Test 2:** >35,000+ Ticks/Sec Sub-Second Replay Throughput
 - **Test 3:** Dynamic DuckDB OHLCV Candle Aggregation
-- **Test 4:** 100% Live vs. Replay Strategy Indicator Parity
+- **Test 4:** Deterministic Live vs. Replay Strategy Indicator Parity

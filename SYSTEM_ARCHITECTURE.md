@@ -1,8 +1,8 @@
-# 🏦 Algo Execution Service — Comprehensive System Architecture & Technical Reference
+# TradeStack Algorithmic Trading Engine — System Architecture & Technical Reference
 
 > **Document Version**: 3.0  
 > **Effective Date**: 2026-09-26  
-> **Source of Truth**: Current Repository Implementation (`./`)  
+> **Source of Truth**: Repository Implementation (`tradestack-algo-engine`, private dev: `algo-execution-service`)  
 > **Primary Instruments**: Bank Nifty (`NSE_INDEX|Nifty Bank`) & Nifty 50 (`NSE_INDEX|Nifty 50`) Options  
 > **Broker Integration**: Upstox V2 REST API + V3 WebSocket (Protobuf)  
 > **Default Trading Mode**: `PAPER_TRADING = True` (Simulated execution with live market data)  
@@ -41,7 +41,7 @@ The **Algo Execution Service** is a real-time, low-latency automated options tra
 * **Multi-Strategy Pipeline**: Executes 11 `BaseStrategy` subclasses implementing the Strategy Pattern, producing 16 distinct named setups.
 * **13-Stage Filter Chain**: Subjected to time-window gates, ADX trend strength minimums, sustained Z-score overextension barriers, ALMA transient impact checks, and shadow regime rules.
 * **Execution & Lifecycle Management**: Converts approved index signals into option strikes (ATM/ITM), enforces market-depth/spread gating, submits buffered limit orders, and manages dynamic trailing stops, break-even triggers, partial profit bookings, and adverse momentum exits.
-* **Operational Mode**: Defaults to **Paper Trading** (`PAPER_TRADING = True`), which runs full analytical and state pipelines against live WebSocket data while simulating order fills locally. Live broker execution (`POST https://api.upstox.com/v2/order/place`) is fully supported and toggled via configuration.
+* **Operational Mode**: Defaults to **Paper Trading** (`PAPER_TRADING = True`), which runs full analytical and state pipelines against live WebSocket data while simulating order fills locally. The public FastAPI contract (`app/main.py`) restricts sessions to `PAPER` / `VIRTUAL` mode (`paper_only: true`). Live broker routing is disabled pending broker reconciliation fixes (`docs/research/live_execution_readiness.md`).
 
 ---
 
@@ -114,7 +114,7 @@ The codebase underwent a major architectural migration, transitioning from a mon
 ### Directory Layout
 
 ```
-./
+
 ├── app/
 │   ├── main.py                         # FastAPI web server, lifecycle hooks, Redis command dispatch
 │   ├── database.py                     # Motor/MongoDB connection management
@@ -196,7 +196,7 @@ All indicators and market structure analytics are computed dynamically on each c
 | **MACD** | Fast = 12, Slow = 26, Signal = 9 | [`indicators.py:75-81`](app/analyzer/indicators.py#L75-L81) | Momentum histogram slope and swing divergence detection |
 | **RSI** | Period = 14 | [`indicators.py:50-51`](app/analyzer/indicators.py#L50-L51) | Overbought/oversold momentum and NCFM zone-shift evaluation |
 | **Stochastic** | K = 14, D = 3, Smooth = 3 | [`indicators.py:68-73`](app/analyzer/indicators.py#L68-L73) | Micro-reversals and impulse trigger validation |
-| **Supertrend** | Period = 10, Multiplier = 3.0 | [`indicators.py:58-66`](app/analyzer/indicators.py#L58-L66) | Trend regime shifts and Supertrend reversal strategies |
+| **Supertrend** | Period = 7, Multiplier = 3.0 (`df.ta.supertrend(length=7, multiplier=3)`) | [`indicators.py:58-66`](app/analyzer/indicators.py#L58-L66) | Trend regime shifts and Supertrend reversal strategies |
 | **Bollinger Bands**| Period = 20, StdDev = 2.0 | [`indicators.py:90-97`](app/analyzer/indicators.py#L90-L97) | Bandwidth squeeze detection and volatility breakouts |
 | **Z-Score** | 20-period: `(Price - SMA20) / StdDev20` | [`indicators.py:99-106`](app/analyzer/indicators.py#L99-L106) | Statistical stretch relative to mean; counter-trend risk limiter |
 
@@ -233,7 +233,7 @@ There are **11 Strategy Classes** producing **16 distinct named setups** (15 fro
 | `ImpulseScalpStrategy` | `IMPULSE_SCALP` | CALL / PUT | Stoch trigger + 5-EMA/MACDh impulse allowed + Uptrend/Downtrend + `ADX >= 25` | 5 | **ACTIVE** |
 | `TrendPullbackContinuationStrategy` | `TREND_PULLBACK` | CALL / PUT | Pullback to EMA9/21 or VWAP + reversal candle + `Vol >= 1.3x` + `ADX >= 25` | 4 | **ACTIVE** |
 | `TrendPullbackContinuationStrategy` | `TREND_CONTINUATION` | CALL / PUT | Continuation breakout in trend + `ADX > 40` + `Vol >= 1.3x` | 4 | **ACTIVE** |
-| `TrendPullbackContinuationStrategy` | `MOMENTUM_ENTRY` | CALL / PUT | High momentum surge (`is_momentum_bull/bear`). Blocked by flag `ENABLE_MOMENTUM_ENTRY=False` | 4 | **DISABLED BY FLAG** |
+| `TrendPullbackContinuationStrategy` | `MOMENTUM_ENTRY` | CALL / PUT | Momentum surge (`is_momentum_bull/bear`); controlled by `ENABLE_MOMENTUM_ENTRY` (default `True` in `config.py`) | 4 | **ACTIVE** |
 | `CprBounceStrategy` | `CPR_BOUNCE` | CALL / PUT | Price touches Central Pivot Range TC/BC within 15 pts + hammer/engulfing | 5 | **ACTIVE** (Can overwrite prior signal) |
 | `VwapBounceStrategy` | `VWAP_BOUNCE` | CALL / PUT | Price within 0.1% of VWAP + reversal candle; Time gate 09:30–14:30 | 5 | **ACTIVE** |
 | `EmaRetestStrategy` | `EMA_RETEST` | CALL / PUT | Price touches EMA9 or EMA21 within 0.1% + reversal candle | 4 | **ACTIVE** |
@@ -304,7 +304,7 @@ flowchart TD
 
 ## 8. Signal Scoring System (NCFM Scoring Engine)
 
-In [`app/analyzer/scoring.py`](app/analyzer/scoring.py), approved signals are scored against a confluence checklist. The minimum score required to trade is **`MIN_SCORE = 7`** (raised from 5 per Barry Johnson DMA institutional standards):
+In [`app/analyzer/scoring.py`](app/analyzer/scoring.py), approved signals are scored against a confluence checklist. The minimum score required to trade is **`MIN_SCORE = 7`** (per Barry Johnson, *Algorithmic Trading & DMA*):
 
 $$\text{Final Score} = \text{Base Score} + \Delta\text{Divergence} + \Delta\text{PCR/OI} + \Delta\text{RSI} + \Delta\text{Volume} + \Delta\text{Z-Score} + \Delta\text{Candle}$$
 
@@ -336,8 +336,8 @@ The system operates across **5 distinct time phases** (IST) throughout the marke
 | Time (IST) | Phase Name | System Behavior | Source Code Reference |
 |:---|:---|:---|:---|
 | **09:15 – 09:30** | **Pre-Trading / Warmup** | Ingests live ticks, builds initial candles, warms up VWAP & indicators. **No orders allowed**. | [`config.py:32`](app/analyzer/config.py#L32) |
-| **09:30 – 12:00** | **Morning Trading Session** | Active signal generation and trade entry across all strategies. | [`filters.py:23`](app/analyzer/filters.py#L23) |
-| **12:00 – 14:00** | **Lunch Slump Block** | **Strict block on all new entries**. Existing positions continue to be monitored. | [`filters.py:20-21`](app/analyzer/filters.py#L20-L21) |
+| **09:30 – 11:45** | **Morning Trading Session** | Active signal generation and trade entry within setup windows. | [`filters.py:23`](app/analyzer/filters.py#L23) |
+| **11:45 – 14:00** | **Midday Cutoff** | **Strict block on all new entries**. Existing positions continue to be monitored. | [`filters.py:20-21`](app/analyzer/filters.py#L20-L21) |
 | **14:00 – 15:15** | **Afternoon Trading Session**| New trade entries permitted. Reversals active. | [`filters.py:27-28`](app/analyzer/filters.py#L27-L28) |
 | **15:15** | **`NO_NEW_ENTRY_AFTER`** | **Hard gate**: `is_time_valid()` returns `False`. No new signals can be generated. | [`config.py:16`](app/analyzer/config.py#L16), [`filters.py:26`](app/analyzer/filters.py#L26) |
 | **15:15 – 15:20** | **Position Runout Window** | Open trades continue trailing stops and checking momentum exit. | [`trading_manager.py:224-258`](app/services/trading_manager.py#L224-L258) |
@@ -395,7 +395,7 @@ In [`trading_manager.py:700-717`](app/services/trading_manager.py#L700-L717):
 * **Entry Orders**: Submitted as **`LIMIT`** orders with a **2% slippage buffer** above the live option LTP:
   $$\text{Limit Price} = \text{round}(\text{option\_ltp} \times 1.02, 1)$$
   *Falls back to `MARKET` only if live option LTP is unavailable ($\le 0$).*
-* **Exit Orders**: All exits (SL, Target, Partial Exit, Force Exit) unconditionally use **`MARKET`** orders to guarantee immediate execution.
+* **Exit Orders**: All exits (SL, Target, Partial Exit, Force Exit) use **`MARKET`** orders to seek immediate fill completion subject to market liquidity.
 * **Fill Polling Reality**: The system treats an order as active immediately upon receiving an `order_id` from Upstox. There is **no background fill-confirmation polling loop**. If the limit order remains pending without a fill, it is cancelled at the 15:20 force exit.
 
 ### Market Depth & Spread Gating
@@ -440,9 +440,9 @@ Before placing an entry order, [`trading_manager.py:630-664`](app/services/tradi
 ```
 
 * **Initial Risk**: $\text{Stop Loss} = \text{Entry} \pm 1.5 \times \text{ATR}$; $\text{Target} = \text{Entry} \pm 2.25 \times \text{ATR}$ (Reward:Risk = 1.5).
-* **Break-Even**: At **$1.5 \times \text{ATR}$** MFE, SL is moved to index entry price.
-* **Partial Exit**: At **$1.2 \times \text{ATR}$** MFE, triggers 50% partial exit. Submits market SELL order for partial lots and decrements active trade quantity. If remaining quantity < 1 lot, partial exit is safely skipped.
-* **Trailing Stop**: Activates at **$1.5 \times \text{ATR}$** MFE. Trails by $1.5 \times \text{ATR}$. When target is reached, trailing buffer **tightens to $0.5 \times \text{ATR}$** rather than hard-exiting (unless `TARGET_ACTION == "HARD_EXIT"`).
+* **Break-Even**: At **$1.0 \times \text{ATR}$** MFE, SL is moved to index entry price.
+* **Partial Exit & Profit Lock**: At **$1.2 \times \text{ATR}$** MFE, triggers 50% partial exit for multi-lot positions and applies a $+0.3 \times \text{ATR}$ profit-lock SL floor.
+* **Trailing Stop**: Activates at **$1.5 \times \text{ATR}$** MFE. Trails with a $1.2 \times \text{ATR}$ buffer, tightening to $0.8 \times \text{ATR}$ after target is reached (unless `target_action == "HARD_EXIT"`).
 * **Momentum Exit**: Independent of ATR, closes the position immediately if 5-EMA slope or MACD histogram slope turns adverse.
 * **PnL Staleness & Sanity Guards**: On exit, live LTP is fetched from Upstox REST API. If cached WebSocket LTP is used and age exceeds 2.0s, a warning is logged. If a trade exits on `STOP_LOSS` but calculated PnL is positive (corrupted quote), PnL is forced to ₹0.00 to prevent inflating daily capital statistics.
 
@@ -472,7 +472,7 @@ class Config:
     MIN_SCORE            = 7         # Minimum NCFM confidence score to trade
 
     TIME_MORNING_START   = time(9, 30)
-    TIME_MORNING_END     = time(12, 0)
+    TIME_MORNING_END     = time(11, 45)
     TIME_AFTERNOON_START = time(14, 0)
     TIME_AFTERNOON_END   = time(15, 30)
 
@@ -497,7 +497,7 @@ EOD_AUDIT_AT             = "15:30"
 | `ENABLE_DYNAMIC_COOLDOWN` | `False` | `trading_manager.py:405` | Disables dynamic cooldown escalation (1m, 3m, 5m); uses fixed 5m |
 | `ENABLE_REGIME_ENGINE` | `False` | `trend_analyzer.py:201` | Disables 4-tier ADX market regime scoring modifiers |
 | `ENABLE_TREND_SCORE` | `False` | `scoring.py:59` | Disables 10-point trend checklist gate |
-| `ENABLE_HTF_CONFIRMATION` | `False` | `filters.py:229` | Disables hard 15m HTF alignment filter on non-reversal setups |
+| `ENABLE_HTF_CONFIRMATION` | `True` | `filters.py` | Enables 15m HTF alignment filter |
 | `ENABLE_EXHAUSTION_BYPASS` | `False` | `filters.py:181` | Disables Bollinger Band overextension bypass in parabolic regimes |
 | `ENABLE_VWAP_REGIME_GATE` | `False` | `filters.py:149` | Disables regime-specific filtering for VWAP bounce |
 | `USE_AI_VALIDATION` | `False` | `trading_manager.py:527` | Disables Gemini LLM trade validation calls |

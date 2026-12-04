@@ -5,12 +5,13 @@ import csv
 from datetime import datetime, timedelta
 import hashlib
 import json
+import os
 from pathlib import Path
 import statistics
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT/'scratch/reports/forensic_2026_09_30'
-SOURCE = Path('chart.csv')
+SOURCE = Path(os.getenv('CHART_CSV_PATH', 'chart.csv'))
 
 
 def main():

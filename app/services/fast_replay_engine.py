@@ -15,9 +15,8 @@ from app.services.redis_stream_manager import redis_stream_manager
 class DuckDBParquetReplaySource(IMarketDataSource):
     """
     Ultra-Fast Parquet & DuckDB Market Data Replay Adapter.
-    Streams tick-by-tick market data at speeds exceeding 100,000+ ticks/sec (unthrottled)
-    or with sub-millisecond precision pacing for accelerated / real-time simulations.
-    Guarantees 100% byte-for-byte lossless parity with live Upstox WebSocket data.
+    Replays recorded Parquet/DuckDB market data in event-time order
+    (unthrottled or paced) for accelerated / real-time paper simulations.
     """
     def __init__(
         self,

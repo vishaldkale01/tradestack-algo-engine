@@ -38,7 +38,7 @@ class Config:
     TIME_AFTERNOON_END   = time(15, 30)  # Until close
 
     # Selection
-    MIN_SCORE = 7   # Stricter (Raised to 7 per Barry Johnson DMA & live empirical proof: +Rs.1,785 profit)
+    MIN_SCORE = 7   # Cutoff score (7 per Barry Johnson, Algorithmic Trading & DMA)
 
 
 # ---------------------------------------------------------------------------
