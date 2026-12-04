@@ -1,7 +1,7 @@
 # Local setup: TradeStack algorithmic trading engine
 
 This Python service analyzes market data, runs paper sessions, and records data for replay.
-It is the private backend of the Node.js gateway. These instructions do not enable live trading.
+It runs behind the companion Node.js gateway on a private loopback boundary. These instructions do not enable live trading.
 
 ## Prerequisites
 
@@ -16,9 +16,8 @@ Optional AI validation is off by default.
 
 ## Install
 
-Clone this repository using the URL shown by GitHub's **Code** button. The repository
-is currently named `algo-execution-service`; a future public release may use
-`tradestack-algo-engine`. Enter the cloned directory, then:
+Clone this repository (`vishaldkale01/tradestack-algo-engine`) using the URL shown by GitHub's **Code** button
+(private development origin: `vishaldkale01/algo-execution-service`). Enter the cloned directory, then:
 
 ```bash
 python3.12 -m venv .venv

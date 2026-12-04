@@ -41,7 +41,7 @@ The HTTP service is started in `app/main.py`; commands are published to Redis an
 - `tests/`: unit, integration-style, replay, recorder, risk, lifecycle, and research regression tests.
 - `data/market_data/`: date/session Parquet recordings and metadata when recorder is enabled.
 - `scratch/`, `reports/`, `logs/`: journals, generated reports, and runtime artifacts; contents are environment/session dependent.
-- `docs/`, `ref/`: supporting documentation/reference material.
+- `docs/`: supporting technical documentation (third-party PDFs and raw market data dumps are excluded from public releases; see `README.md` for bibliographic citations).
 
 ## 4. Signal logic
 
